@@ -1028,12 +1028,51 @@
   }
 
   /* ============================================================
+     来源网页侧边抽屉：点来源链接从右侧拉出预览，不跳新标签页
+     ============================================================ */
+  .src-drawer { position: fixed; inset: 0; z-index: 70; }
+  .src-drawer-mask {
+    position: absolute; inset: 0;
+    background: rgba(23, 32, 47, .38);
+    backdrop-filter: blur(2px);
+    -webkit-backdrop-filter: blur(2px);
+    animation: backdrop-in var(--dur) var(--ease) both;
+  }
+  .src-drawer-panel {
+    position: absolute; top: 0; right: 0; bottom: 0;
+    width: min(640px, 96vw);
+    display: flex; flex-direction: column;
+    background: var(--card); border-left: 1px solid var(--line);
+    box-shadow: var(--shadow-l);
+    transform: translateX(101%);
+    transition: transform var(--dur-slow) var(--ease);
+  }
+  .src-drawer.open .src-drawer-panel { transform: translateX(0); }
+  .src-drawer-head {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+    padding: 18px 20px 12px; border-bottom: 1px solid var(--line-soft);
+  }
+  .src-drawer-head h2 { margin: 2px 0 4px; font-size: 15px; font-weight: 700; overflow-wrap: anywhere; }
+  .src-drawer-url { margin: 0; font-size: 12px; color: var(--muted); word-break: break-all; max-height: 3.4em; overflow: hidden; }
+  .src-drawer-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .src-drawer-hint {
+    margin: 0; padding: 8px 20px; font-size: 12px; line-height: 1.6;
+    color: var(--amber); background: var(--amber-soft); border-bottom: 1px solid var(--amber-line);
+  }
+  .src-drawer-frame { flex: 1; width: 100%; border: 0; background: #fff; }
+  .src-drawer-fallback { flex: 1; padding: 20px; font-size: 13.5px; color: var(--ink-2); line-height: 1.8; overflow-wrap: anywhere; }
+  body.src-drawer-open { overflow: hidden; }
+  @media (max-width: 640px) { .src-drawer-panel { width: 100%; } }
+  @media (prefers-reduced-motion: reduce) { .src-drawer-panel { transition: none; } }
+
+  /* ============================================================
      打印：白底单栏，隐藏目录 / 侧栏 / 工具
      ============================================================ */
   @media print {
     #report-toc, .report-toc, .report-side, .report-tools, .report-back,
     .report-details, .report-empty, .report-bar, .report-diff,
-    header.top, footer, .bg, .modal-backdrop, .toast, .font-picker { display: none !important; }
+    header.top, footer, .bg, .modal-backdrop, .toast, .font-picker,
+    .src-drawer { display: none !important; }
     body { background: #fff; color: #000; font-size: 12pt; }
     body::before { display: none; }
     .wrap, body.mode-report .wrap { max-width: none; padding: 0; }
@@ -1518,6 +1557,31 @@
 </div>
 
 <div class="toast" id="toast" hidden></div>
+
+<aside class="src-drawer" id="source-drawer" hidden aria-hidden="true">
+  <div class="src-drawer-mask" id="source-drawer-mask"></div>
+  <section class="src-drawer-panel" id="source-drawer-panel" role="dialog" aria-modal="true"
+    aria-labelledby="source-drawer-title">
+    <header class="src-drawer-head">
+      <div>
+        <p class="eyebrow">SOURCE PREVIEW</p>
+        <h2 id="source-drawer-title">来源网页</h2>
+        <p class="src-drawer-url" id="source-drawer-url"></p>
+      </div>
+      <div class="src-drawer-actions">
+        <button class="btn ghost" id="source-drawer-copy" type="button">复制链接</button>
+        <button class="icon-btn" id="source-drawer-close" type="button" aria-label="关闭来源预览">×</button>
+      </div>
+    </header>
+    <p class="src-drawer-hint" id="source-drawer-hint">
+      若下方空白，说明该站点禁止被嵌入（X-Frame-Options / CSP）；可点「复制链接」到浏览器打开，不会自动跳转新标签页。
+    </p>
+    <iframe class="src-drawer-frame" id="source-drawer-frame" title="来源网页预览"
+      referrerpolicy="no-referrer" loading="lazy"
+      sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
+    <div class="src-drawer-fallback" id="source-drawer-fallback" hidden></div>
+  </section>
+</aside>
 
 <footer>LangGraph + Function Calling 研究助手 MVP · 人工确认后才执行写操作</footer>
 
@@ -2875,6 +2939,124 @@
     toastTimer = setTimeout(() => { toast.hidden = true; }, 2800);
   }
 
+  // ---------- 来源网页侧边抽屉：点来源链接在右侧预览，不跳新标签页 ----------
+  let sourceDrawerTimer = null;
+  let sourceDrawerReturnFocus = null;
+
+  function sourceHrefOf(link) {
+    const href = String((link && link.getAttribute && link.getAttribute("href")) || "").trim();
+    if (!href) return "";
+    if (/^https?:\/\//i.test(href) || /^kb:\/\//i.test(href)) return href;
+    return "";
+  }
+
+  function openSourceDrawer(url, label) {
+    const drawer = $("source-drawer");
+    if (!drawer || !url) return;
+    const isKb = url.slice(0, 5) === "kb://";
+    const text = String(label || "").trim();
+    sourceDrawerReturnFocus = document.activeElement;
+    $("source-drawer-title").textContent =
+      (text && text !== url && text.length <= 80) ? text : (isKb ? "本地知识库来源" : "来源网页");
+    $("source-drawer-url").textContent = url;
+    const frame = $("source-drawer-frame");
+    const fallback = $("source-drawer-fallback");
+    const hint = $("source-drawer-hint");
+    if (isKb) {
+      frame.hidden = true;
+      frame.removeAttribute("src");
+      fallback.hidden = false;
+      fallback.textContent = "「" + url + "」是本地知识库片段（kb://），没有可预览的外部网页；" +
+        "原文摘录见右侧证据卡或报告正文。";
+      hint.hidden = true;
+    } else {
+      fallback.hidden = true;
+      frame.hidden = false;
+      hint.hidden = false;
+      if (frame.getAttribute("src") !== url) frame.src = url;
+    }
+    clearTimeout(sourceDrawerTimer);
+    drawer.hidden = false;
+    drawer.setAttribute("aria-hidden", "false");
+    document.body.classList.add("src-drawer-open");
+    requestAnimationFrame(() => drawer.classList.add("open"));
+    const closeBtn = $("source-drawer-close");
+    if (closeBtn && closeBtn.focus) closeBtn.focus({ preventScroll: true });
+  }
+
+  function closeSourceDrawer() {
+    const drawer = $("source-drawer");
+    if (!drawer || drawer.hidden) return;
+    drawer.classList.remove("open");
+    drawer.setAttribute("aria-hidden", "true");
+    document.body.classList.remove("src-drawer-open");
+    const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    clearTimeout(sourceDrawerTimer);
+    sourceDrawerTimer = setTimeout(() => {
+      drawer.hidden = true;
+      const frame = $("source-drawer-frame");
+      if (frame) frame.src = "about:blank";
+    }, reduce ? 0 : 240);
+    if (sourceDrawerReturnFocus && sourceDrawerReturnFocus.focus) {
+      sourceDrawerReturnFocus.focus({ preventScroll: true });
+    }
+  }
+
+  function copySourceUrl() {
+    const url = ($("source-drawer-url") || {}).textContent || "";
+    if (!url) return;
+    const fallback = () => {
+      try {
+        const input = document.createElement("textarea");
+        input.value = url;
+        input.setAttribute("readonly", "readonly");
+        input.style.position = "fixed";
+        input.style.top = "-1000px";
+        input.style.opacity = "0";
+        document.body.appendChild(input);
+        input.select();
+        const ok = document.execCommand && document.execCommand("copy");
+        document.body.removeChild(input);
+        showToast(ok ? "已复制来源链接" : "复制失败，请手动选择链接");
+      } catch (err) {
+        showToast("复制失败，请手动选择链接");
+      }
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(url).then(() => showToast("已复制来源链接"), fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  function bindSourceDrawer() {
+    const drawer = $("source-drawer");
+    if (!drawer) return;
+    $("source-drawer-close").addEventListener("click", closeSourceDrawer);
+    $("source-drawer-mask").addEventListener("click", closeSourceDrawer);
+    $("source-drawer-copy").addEventListener("click", copySourceUrl);
+    // 全局拦截来源链接：默认从右侧抽屉预览，不打开新标签页；
+    // 带 Ctrl/Cmd/Shift 的点击仍交给浏览器（用户显式选择新标签时可用）。
+    document.addEventListener("click", (event) => {
+      if (event.defaultPrevented || event.button !== 0) return;
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const link = event.target && event.target.closest ? event.target.closest("a[href]") : null;
+      const href = sourceHrefOf(link);
+      if (!href) return;
+      if (link.dataset && link.dataset.noDrawer != null) return;
+      if (/^https?:\/\//i.test(href) && location.origin !== "null" &&
+        href.indexOf(location.origin + "/") === 0) return; // 站内链接照常跳转
+      event.preventDefault();
+      openSourceDrawer(href, (link.textContent || "").trim());
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !drawer.hidden) {
+        event.preventDefault();
+        closeSourceDrawer();
+      }
+    });
+  }
+
   function setConfigMsg(text, kind) {
     const box = $("config-msg");
     if (!text) {
@@ -3649,6 +3831,7 @@
   if (reportThreadId) {
     bindReportTools();
   }
+  bindSourceDrawer();
 
   // 页面加载时显示 LLM 模式；file:// 或后端不可用时自动进入静态演示模式
   // 可选参数：?q=研究问题 预填问题；?autostart=1 自动开始；?collapse=1 执行进度默认收起（深链/截图用）

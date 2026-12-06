@@ -80,3 +80,19 @@
   18,453 字符 / 19,829 字节。
 - **遗留**：`原型图/` 22 张仍是视觉重做前的旧版深色截图，待按新 UI 重拍；
   `theme-dark` 这个 style id 名不副实，但为了测试断言保留。
+
+## 七、后续功能增补：来源网页侧边抽屉（2026-12-06）
+
+视觉重做后追加的一个交互改动（因此当前 `index.html` 不再是「只换样式」状态）：
+
+- 新增 `<aside id="source-drawer">`：右侧滑出面板（标题 / URL / iframe / `kb://` 说明区 /
+  复制链接 / 关闭按钮），默认隐藏；
+- 全局 click 委托拦截 `http(s)` / `kb://` 来源链接 → `preventDefault()` → 抽屉打开，
+  **不跳转新标签页**；支持 Esc / 遮罩 / 关闭按钮；Ctrl/Cmd/Shift+点击仍交给浏览器；
+- 站点禁止 iframe 嵌入时显示「复制链接到浏览器打开」提示；`kb://` 显示知识库片段说明；
+- 打印时 `.src-drawer` 隐藏；来源链接保留真实 `href + target="_blank"` 作为无 JS 兜底；
+- 新增 `tests/test_source_drawer.py` 7 例；`pytest -q` → **307 passed**；
+  CDP（Chrome DevTools Protocol）实测报告页/终稿卡：点链接后地址栏不变、抽屉打开、
+  iframe src 正确、Esc 关闭、目录锚点不受影响；
+- 基线更新：`index.html` 3889 行 / 162,119 字符 / 146 个 id / 100 个函数。
+

@@ -9,7 +9,7 @@
 
 | 文件 | 行数（约） | 作用 |
 | --- | --- | --- |
-| [`index.html`](../index.html) | 3706 | 单页主界面：研究输入、14 段执行进度、草稿/邮件/Notion 确认、历史抽屉、Trace 瀑布、模型设置、未完成/中断卡片 |
+| [`index.html`](../index.html) | 3889 | 单页主界面：研究输入、14 段执行进度、草稿/邮件/Notion 确认、历史抽屉、Trace 瀑布、模型设置、未完成/中断卡片、来源网页侧边抽屉 |
 | [`launch.html`](../launch.html) | 486 | 一键启用启动页：探测 `/api/health` → 进入主界面并弹模型设置；`file://` 下降级静态演示 |
 | [`start.bat`](../start.bat) | 32 | Windows 启动脚本（起 `web.py` + 4 秒后打开浏览器），严格说属于部署脚本 |
 
@@ -18,6 +18,8 @@
 - 无构建步骤：单文件 HTML + 内联 CSS/JS，双击即可演示；
 - 2026-12 视觉重做（浅色 Paper Studio 版，方案 A）：只替换了 `<style>`，DOM 骨架与 JS 未变，
   交付记录见 [`../开发文档/视觉重做CHANGELOG.md`](../开发文档/视觉重做CHANGELOG.md)；
+- 2026-12 追加「来源网页侧边抽屉」：来源链接拦截为右侧 iframe 预览（不跳新标签页），
+  属于新增 DOM/JS，契约见 [`../开发文档/前端契约.md`](../开发文档/前端契约.md) §5.8；
 - 由 `web.py` 托管时通过 NDJSON 流（`fetch` + `ReadableStream`）消费 `/api/research/stream`；
 - 状态与交互全部在 `index.html` 的 IIFE 内：`NODE_ORDER` / `STAGE_FUN` / `NODE_LABELS` 必须与
   `graph._node_functions()` 顺序一致（有测试 `tests/test_web_config.py` 守护）；
@@ -29,4 +31,4 @@
 2. 改 `web.py`：`INDEX_FILE = BASE_DIR / "frontend" / "index.html"`、`LAUNCH_FILE` 同理；
 3. 改 `start.bat` 提示文案（如涉及）；
 4. 改 `tests/test_launch_page.py`、`tests/test_web_config.py` 中的路径；
-5. 全量 `pytest -q`（当前 300 例）+ 实际打开页面回归。
+5. 全量 `pytest -q`（当前 307 例）+ 实际打开页面回归。
