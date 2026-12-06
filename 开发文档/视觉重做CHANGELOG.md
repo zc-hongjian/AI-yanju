@@ -86,13 +86,18 @@
 视觉重做后追加的一个交互改动（因此当前 `index.html` 不再是「只换样式」状态）：
 
 - 新增 `<aside id="source-drawer">`：右侧滑出面板（标题 / URL / iframe / `kb://` 说明区 /
-  复制链接 / 关闭按钮），默认隐藏；
+  复制链接 / 关闭按钮 / 拖拽手柄 / 横向滚动容器 / 「适应宽度」按钮），默认隐藏；
 - 全局 click 委托拦截 `http(s)` / `kb://` 来源链接 → `preventDefault()` → 抽屉打开，
   **不跳转新标签页**；支持 Esc / 遮罩 / 关闭按钮；Ctrl/Cmd/Shift+点击仍交给浏览器；
 - 站点禁止 iframe 嵌入时显示「复制链接到浏览器打开」提示；`kb://` 显示知识库片段说明；
 - 打印时 `.src-drawer` 隐藏；来源链接保留真实 `href + target="_blank"` 作为无 JS 兜底；
-- 新增 `tests/test_source_drawer.py` 7 例；`pytest -q` → **307 passed**；
-  CDP（Chrome DevTools Protocol）实测报告页/终稿卡：点链接后地址栏不变、抽屉打开、
-  iframe src 正确、Esc 关闭、目录锚点不受影响；
-- 基线更新：`index.html` 3889 行 / 162,119 字符 / 146 个 id / 100 个函数。
+- **可调宽 / 横向滚动（同日第二轮反馈）**：左边缘手柄拖动调宽（360px ~ 96vw，
+  `localStorage["agent-source-drawer-width"]` 记住宽度，双击复位，键盘 ←/→ 可调）；
+  iframe 按 1100px 桌面宽度渲染放在 `#source-drawer-scroll` 横向滚动容器里，页面显示不完整时
+  可拖底部滚动条左右查看；「适应宽度 / 桌面宽度」一键切换（`agent-source-drawer-fit`）；
+- 新增 `tests/test_source_drawer.py` 9 例；`pytest -q` → **309 passed**；
+  CDP 实测：点链接后地址栏不变、抽屉打开、Esc 关闭、目录锚点不受影响；拖拽 210px 后
+  640 → 847px 且写入 localStorage、滚动容器 clientWidth 846 < scrollWidth 1100 可横向滚动、
+  「适应宽度」切换生效、双击复位 640px；
+- 基线更新：`index.html` 4042 行 / 168,529 字符 / 150 个 id / 114 个函数。
 

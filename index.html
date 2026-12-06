@@ -1040,7 +1040,8 @@
   }
   .src-drawer-panel {
     position: absolute; top: 0; right: 0; bottom: 0;
-    width: min(640px, 96vw);
+    width: var(--src-w, min(640px, 96vw));
+    min-width: 320px; max-width: 96vw;
     display: flex; flex-direction: column;
     background: var(--card); border-left: 1px solid var(--line);
     box-shadow: var(--shadow-l);
@@ -1048,6 +1049,22 @@
     transition: transform var(--dur-slow) var(--ease);
   }
   .src-drawer.open .src-drawer-panel { transform: translateX(0); }
+  .src-drawer-resize {
+    position: absolute; left: -4px; top: 0; bottom: 0; width: 12px;
+    cursor: col-resize; touch-action: none; z-index: 3;
+    display: flex; align-items: center; justify-content: center;
+    background: transparent;
+  }
+  .src-drawer-resize::after {
+    content: ""; width: 3px; height: 46px; border-radius: 999px;
+    background: var(--line-strong); opacity: 0;
+    transition: opacity var(--dur) var(--ease), background var(--dur) var(--ease);
+  }
+  .src-drawer-panel:hover .src-drawer-resize::after,
+  .src-drawer-resize:focus-visible::after { opacity: 1; }
+  .src-drawer-resize:focus-visible { outline: none; }
+  .src-drawer-resize:focus-visible::after { background: var(--accent); }
+  body.src-drawer-resizing { user-select: none; cursor: col-resize; }
   .src-drawer-head {
     display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
     padding: 18px 20px 12px; border-bottom: 1px solid var(--line-soft);
@@ -1055,14 +1072,22 @@
   .src-drawer-head h2 { margin: 2px 0 4px; font-size: 15px; font-weight: 700; overflow-wrap: anywhere; }
   .src-drawer-url { margin: 0; font-size: 12px; color: var(--muted); word-break: break-all; max-height: 3.4em; overflow: hidden; }
   .src-drawer-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .src-drawer-actions .btn { padding: 5px 10px; font-size: 12px; }
   .src-drawer-hint {
     margin: 0; padding: 8px 20px; font-size: 12px; line-height: 1.6;
     color: var(--amber); background: var(--amber-soft); border-bottom: 1px solid var(--amber-line);
   }
-  .src-drawer-frame { flex: 1; width: 100%; border: 0; background: #fff; }
+  .src-drawer-scroll { flex: 1; overflow: auto; background: #fff; }
+  .src-drawer-stage { min-width: 1100px; height: 100%; }
+  .src-drawer-stage.fit { min-width: 100%; }
+  .src-drawer-frame { display: block; width: 100%; height: 100%; min-height: 480px; border: 0; background: #fff; }
   .src-drawer-fallback { flex: 1; padding: 20px; font-size: 13.5px; color: var(--ink-2); line-height: 1.8; overflow-wrap: anywhere; }
   body.src-drawer-open { overflow: hidden; }
-  @media (max-width: 640px) { .src-drawer-panel { width: 100%; } }
+  @media (max-width: 640px) {
+    .src-drawer-panel { width: 100%; min-width: 0; }
+    .src-drawer-resize { display: none; }
+    .src-drawer-stage { min-width: 100%; }
+  }
   @media (prefers-reduced-motion: reduce) { .src-drawer-panel { transition: none; } }
 
   /* ============================================================
@@ -1562,6 +1587,9 @@
   <div class="src-drawer-mask" id="source-drawer-mask"></div>
   <section class="src-drawer-panel" id="source-drawer-panel" role="dialog" aria-modal="true"
     aria-labelledby="source-drawer-title">
+    <div class="src-drawer-resize" id="source-drawer-resize" role="separator"
+      aria-orientation="vertical" aria-label="拖动调整来源抽屉宽度" tabindex="0"
+      title="拖动调整宽度（双击复位）"></div>
     <header class="src-drawer-head">
       <div>
         <p class="eyebrow">SOURCE PREVIEW</p>
@@ -1569,16 +1597,22 @@
         <p class="src-drawer-url" id="source-drawer-url"></p>
       </div>
       <div class="src-drawer-actions">
+        <button class="btn ghost" id="source-drawer-width-toggle" type="button"
+          title="在「适应宽度」和「桌面宽度」之间切换">适应宽度</button>
         <button class="btn ghost" id="source-drawer-copy" type="button">复制链接</button>
         <button class="icon-btn" id="source-drawer-close" type="button" aria-label="关闭来源预览">×</button>
       </div>
     </header>
     <p class="src-drawer-hint" id="source-drawer-hint">
-      若下方空白，说明该站点禁止被嵌入（X-Frame-Options / CSP）；可点「复制链接」到浏览器打开，不会自动跳转新标签页。
+      可拖动左边缘调整宽度；页面过宽时用底部横向滚动条或点「适应宽度」；若下方空白，说明该站点禁止被嵌入（X-Frame-Options / CSP），可点「复制链接」到浏览器打开，不会自动跳转新标签页。
     </p>
-    <iframe class="src-drawer-frame" id="source-drawer-frame" title="来源网页预览"
-      referrerpolicy="no-referrer" loading="lazy"
-      sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
+    <div class="src-drawer-scroll" id="source-drawer-scroll">
+      <div class="src-drawer-stage" id="source-drawer-stage">
+        <iframe class="src-drawer-frame" id="source-drawer-frame" title="来源网页预览"
+          referrerpolicy="no-referrer" loading="lazy"
+          sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
+      </div>
+    </div>
     <div class="src-drawer-fallback" id="source-drawer-fallback" hidden></div>
   </section>
 </aside>
@@ -2940,14 +2974,112 @@
   }
 
   // ---------- 来源网页侧边抽屉：点来源链接在右侧预览，不跳新标签页 ----------
+  // 可拖动左边缘调宽（记住宽度）；iframe 按桌面宽度渲染，页面过宽时抽屉内可横向滚动 / 一键适应宽度。
+  const SOURCE_DRAWER_WIDTH_KEY = "agent-source-drawer-width";
+  const SOURCE_DRAWER_FIT_KEY = "agent-source-drawer-fit";
+  const SOURCE_DRAWER_MIN_WIDTH = 360;
+  const SOURCE_DRAWER_DEFAULT_WIDTH = 640;
+  const SOURCE_DRAWER_DESKTOP_WIDTH = 1100;
   let sourceDrawerTimer = null;
   let sourceDrawerReturnFocus = null;
+  let sourceDrawerWidth = SOURCE_DRAWER_DEFAULT_WIDTH;
+  let sourceDrawerFit = false;
+  let sourceDrawerResizing = false;
 
   function sourceHrefOf(link) {
     const href = String((link && link.getAttribute && link.getAttribute("href")) || "").trim();
     if (!href) return "";
     if (/^https?:\/\//i.test(href) || /^kb:\/\//i.test(href)) return href;
     return "";
+  }
+
+  function sourceDrawerMaxWidth() {
+    return Math.max(SOURCE_DRAWER_MIN_WIDTH + 80, Math.round(window.innerWidth * 0.96));
+  }
+
+  function clampSourceDrawerWidth(px) {
+    return Math.min(Math.max(Math.round(Number(px) || 0), SOURCE_DRAWER_MIN_WIDTH), sourceDrawerMaxWidth());
+  }
+
+  function applySourceDrawerWidth(px) {
+    sourceDrawerWidth = clampSourceDrawerWidth(px);
+    const panel = $("source-drawer-panel");
+    if (panel) panel.style.setProperty("--src-w", sourceDrawerWidth + "px");
+  }
+
+  function readSourceDrawerWidth() {
+    try {
+      const saved = Number(localStorage.getItem(SOURCE_DRAWER_WIDTH_KEY));
+      return saved > 0 ? saved : Math.min(SOURCE_DRAWER_DEFAULT_WIDTH, sourceDrawerMaxWidth());
+    } catch (err) {
+      return Math.min(SOURCE_DRAWER_DEFAULT_WIDTH, sourceDrawerMaxWidth());
+    }
+  }
+
+  function persistSourceDrawerWidth() {
+    try { localStorage.setItem(SOURCE_DRAWER_WIDTH_KEY, String(sourceDrawerWidth)); } catch (err) { /* 隐私模式忽略 */ }
+  }
+
+  function applySourceDrawerFit(fit) {
+    sourceDrawerFit = Boolean(fit);
+    const stage = $("source-drawer-stage");
+    if (stage) {
+      stage.classList.toggle("fit", sourceDrawerFit);
+      // 桌面宽度：固定 1100px，页面按桌面视口渲染，横向滚动查看；适应宽度：跟随抽屉宽度
+      stage.style.minWidth = sourceDrawerFit ? "100%" : SOURCE_DRAWER_DESKTOP_WIDTH + "px";
+    }
+    const btn = $("source-drawer-width-toggle");
+    if (btn) btn.textContent = sourceDrawerFit ? "桌面宽度" : "适应宽度";
+  }
+
+  function readSourceDrawerFit() {
+    try { return localStorage.getItem(SOURCE_DRAWER_FIT_KEY) === "1"; } catch (err) { return false; }
+  }
+
+  function persistSourceDrawerFit() {
+    try { localStorage.setItem(SOURCE_DRAWER_FIT_KEY, sourceDrawerFit ? "1" : "0"); } catch (err) { /* ignore */ }
+  }
+
+  function toggleSourceDrawerFit() {
+    applySourceDrawerFit(!sourceDrawerFit);
+    persistSourceDrawerFit();
+    showToast(sourceDrawerFit
+      ? "已切换为适应宽度（页面会压缩到抽屉宽度）"
+      : "已切换为桌面宽度（页面更完整，可横向滚动）");
+  }
+
+  function startSourceDrawerResize(event) {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (!event.isPrimary && event.pointerId !== undefined) return;
+    event.preventDefault();
+    sourceDrawerResizing = true;
+    document.body.classList.add("src-drawer-resizing");
+    try { event.target.setPointerCapture && event.target.setPointerCapture(event.pointerId); } catch (err) { /* ignore */ }
+  }
+
+  function moveSourceDrawerResize(event) {
+    if (!sourceDrawerResizing) return;
+    applySourceDrawerWidth(window.innerWidth - event.clientX);
+  }
+
+  function endSourceDrawerResize() {
+    if (!sourceDrawerResizing) return;
+    sourceDrawerResizing = false;
+    document.body.classList.remove("src-drawer-resizing");
+    persistSourceDrawerWidth();
+  }
+
+  function resetSourceDrawerWidth() {
+    applySourceDrawerWidth(Math.min(SOURCE_DRAWER_DEFAULT_WIDTH, sourceDrawerMaxWidth()));
+    persistSourceDrawerWidth();
+    showToast("来源抽屉宽度已复位");
+  }
+
+  function resizeSourceDrawerByKeyboard(event) {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    applySourceDrawerWidth(sourceDrawerWidth + (event.key === "ArrowLeft" ? 60 : -60));
+    persistSourceDrawerWidth();
   }
 
   function openSourceDrawer(url, label) {
@@ -2962,19 +3094,23 @@
     const frame = $("source-drawer-frame");
     const fallback = $("source-drawer-fallback");
     const hint = $("source-drawer-hint");
+    const scroll = $("source-drawer-scroll");
     if (isKb) {
       frame.hidden = true;
       frame.removeAttribute("src");
+      if (scroll) scroll.hidden = true;
       fallback.hidden = false;
       fallback.textContent = "「" + url + "」是本地知识库片段（kb://），没有可预览的外部网页；" +
         "原文摘录见右侧证据卡或报告正文。";
       hint.hidden = true;
     } else {
       fallback.hidden = true;
+      if (scroll) scroll.hidden = false;
       frame.hidden = false;
       hint.hidden = false;
       if (frame.getAttribute("src") !== url) frame.src = url;
     }
+    applySourceDrawerWidth(readSourceDrawerWidth());
     clearTimeout(sourceDrawerTimer);
     drawer.hidden = false;
     drawer.setAttribute("aria-hidden", "false");
@@ -3035,6 +3171,26 @@
     $("source-drawer-close").addEventListener("click", closeSourceDrawer);
     $("source-drawer-mask").addEventListener("click", closeSourceDrawer);
     $("source-drawer-copy").addEventListener("click", copySourceUrl);
+    $("source-drawer-width-toggle").addEventListener("click", toggleSourceDrawerFit);
+
+    const handle = $("source-drawer-resize");
+    handle.addEventListener("pointerdown", startSourceDrawerResize);
+    handle.addEventListener("dblclick", resetSourceDrawerWidth);
+    handle.addEventListener("keydown", resizeSourceDrawerByKeyboard);
+    // 用 window 级监听，拖出面板/窗口外也能继续调整
+    window.addEventListener("pointermove", moveSourceDrawerResize);
+    window.addEventListener("pointerup", endSourceDrawerResize);
+    window.addEventListener("pointercancel", endSourceDrawerResize);
+    window.addEventListener("resize", () => {
+      if (!drawer.hidden) applySourceDrawerWidth(sourceDrawerWidth);
+    });
+    // Esc 优先关闭（含抽屉内焦点在 iframe 外的情况）
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !drawer.hidden) {
+        event.preventDefault();
+        closeSourceDrawer();
+      }
+    });
     // 全局拦截来源链接：默认从右侧抽屉预览，不打开新标签页；
     // 带 Ctrl/Cmd/Shift 的点击仍交给浏览器（用户显式选择新标签时可用）。
     document.addEventListener("click", (event) => {
@@ -3049,12 +3205,9 @@
       event.preventDefault();
       openSourceDrawer(href, (link.textContent || "").trim());
     });
-    document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && !drawer.hidden) {
-        event.preventDefault();
-        closeSourceDrawer();
-      }
-    });
+    // 初始化宽度与“适应宽度”开关（记住上次选择）
+    applySourceDrawerWidth(readSourceDrawerWidth());
+    applySourceDrawerFit(readSourceDrawerFit());
   }
 
   function setConfigMsg(text, kind) {

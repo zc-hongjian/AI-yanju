@@ -13,7 +13,7 @@
 | [视觉重做CHANGELOG.md](视觉重做CHANGELOG.md) | 视觉重做交付记录（Paper Studio 浅色版）：设计 token、改动区块、已知取舍、自检与仓库集成验证 | 手写（每次前端改版追加） |
 | [数据库设计文档.md](数据库设计文档.md) | 存储总览、`sessions.sqlite`、`checkpoints.sqlite`（LangGraph）、`kb_index.json`、JSONL 日志/trace、生命周期 | 手写，随 schema 变更同步 |
 | [质量与可靠性设计.md](质量与可靠性设计.md) | 结构化日志字段、重试/降级、编码清洗、防编造四重约束、证据提取与报告分节、消融开关 | 手写（原 README §6–8） |
-| [测试与验收.md](测试与验收.md) | 测试分层表、公共夹具、9 项功能验收对照、当前 307 用例/9-9/6-6 | 手写（原 README §9–10） |
+| [测试与验收.md](测试与验收.md) | 测试分层表、公共夹具、9 项功能验收对照、当前 309 用例/9-9/6-6 | 手写（原 README §9–10） |
 | [评测方法.md](评测方法.md) | 40 题数据集、mock/real/real+llm 三种模式、指标定义、最新结果与口径限制 | 手写（原 README §12） |
 | [OPTIMIZATION.md](OPTIMIZATION.md) | 优化路线图 + 历次改造实施记录（P0、P0-1/2/3、报告质量、UI 等） | 手写 |
 | [VERIFICATION_REPORT.md](VERIFICATION_REPORT.md) | 早期独立验收报告（历史存档，保留原始数字） | 存档 |
@@ -38,6 +38,6 @@
 | --- | --- |
 | [`../原型图/`](../原型图/) | 页面原型/界面截图（原 `docs/`） |
 | [`../evaluation/`](../evaluation/) | 评测集、跑分/验收脚本、mock fixture |
-| [`../tests/`](../tests/) | 47 个测试文件 / 307 个用例 |
+| [`../tests/`](../tests/) | 47 个测试文件 / 309 个用例 |
 | [`../backend/`](../backend/) | 后端代码索引（代码仍在根目录） |
 | [`../frontend/`](../frontend/) | 前端代码索引（代码仍在根目录） |

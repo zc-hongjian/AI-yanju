@@ -19,8 +19,8 @@ def _html() -> str:
 
 
 def _drawer_block(html: str) -> str:
-    """截出抽屉相关脚本段（从 openSourceDrawer 到 bindSourceDrawer 结束）。"""
-    start = html.index("function openSourceDrawer")
+    """截出抽屉相关脚本段（从宽度常量到 setConfigMsg 之前）。"""
+    start = html.index("const SOURCE_DRAWER_WIDTH_KEY")
     end = html.index("function setConfigMsg")
     return html[start:end]
 
@@ -96,6 +96,45 @@ def test_source_drawer_is_hidden_when_printing() -> None:
     # 注释里也会出现 "@media print"，这里取最后一段（真实打印规则）
     print_css = html[html.rindex("@media print"):]
     assert ".src-drawer" in print_css[:2000], "打印时不能把来源抽屉排进 PDF"
+
+
+def test_source_drawer_is_resizable_with_width_memory() -> None:
+    """侧边栏可拖动调宽：拖拽手柄、键盘方向键、双击复位、记住上次宽度。"""
+    html = _html()
+    block = _drawer_block(html)
+
+    assert 'id="source-drawer-resize"' in html
+    assert 'role="separator"' in html and 'aria-orientation="vertical"' in html
+    assert "cursor: col-resize" in html
+    assert "SOURCE_DRAWER_WIDTH_KEY" in block
+    assert "agent-source-drawer-width" in block
+    assert "SOURCE_DRAWER_MIN_WIDTH" in block and "sourceDrawerMaxWidth" in block
+    assert 'addEventListener("pointerdown", startSourceDrawerResize)' in block
+    assert 'addEventListener("pointermove", moveSourceDrawerResize)' in block
+    assert 'addEventListener("pointerup", endSourceDrawerResize)' in block
+    assert 'addEventListener("dblclick", resetSourceDrawerWidth)' in block
+    assert "resizeSourceDrawerByKeyboard" in block
+    assert 'event.key !== "ArrowLeft"' in block and '"ArrowRight"' in block
+    assert "localStorage.setItem(SOURCE_DRAWER_WIDTH_KEY" in block
+
+
+def test_source_drawer_scrolls_horizontally_and_has_fit_toggle() -> None:
+    """宽度不够时页面不被裁掉：桌面宽度渲染 + 横向滚动条，另有一键「适应宽度」。"""
+    html = _html()
+    block = _drawer_block(html)
+
+    assert 'id="source-drawer-scroll"' in html
+    assert 'id="source-drawer-stage"' in html
+    assert 'id="source-drawer-width-toggle"' in html
+    assert ".src-drawer-scroll" in html and "overflow: auto" in html
+    assert ".src-drawer-stage { min-width: 1100px" in html
+    assert ".src-drawer-stage.fit" in html
+    assert "适应宽度" in html and "桌面宽度" in html
+    assert "SOURCE_DRAWER_DESKTOP_WIDTH" in block and "1100" in block
+    assert "toggleSourceDrawerFit" in block
+    assert "sourceDrawerFit" in block
+    # kb:// 来源没有网页可预览，滚动容器也要一起隐藏
+    assert "if (scroll) scroll.hidden = true" in block
 
 
 def test_source_links_still_carry_real_href_for_no_js_fallback() -> None:
