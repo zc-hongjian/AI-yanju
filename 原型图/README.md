@@ -1,16 +1,13 @@
 # 原型图（界面截图）
 
 本目录存放项目全部页面原型/界面截图，共 22 张。所有截图都来自真实运行的页面
-（Chrome headless / CDP 驱动），不是设计稿。
-
-> ⚠️ 截图版本：本目录仍是 **2026-12 视觉重做之前**的深色界面截图。2026-12-06 已换成
-> 浅色 Paper Studio 版（见 [开发文档/视觉重做CHANGELOG.md](../开发文档/视觉重做CHANGELOG.md)），
-> 新截图待重拍后按原文件名覆盖、并删除本提示。
+（Chrome headless / CDP 驱动），不是设计稿；截图版本 = 2026-12 视觉重做后的浅色
+Paper Studio 版（见 [开发文档/视觉重做CHANGELOG.md](../开发文档/视觉重做CHANGELOG.md)）。
 
 | 文件 | 页面 | 说明 |
 | --- | --- | --- |
 | [web-ui.png](web-ui.png) | 主界面 | 研究问题输入、执行进度、历史会话入口 |
-| [web-ui-dark.png](web-ui-dark.png) | 主界面（深色主题） | 深色科技风主题下的完整页面 |
+| [web-ui-wide.png](web-ui-wide.png) | 主界面（1920 宽屏） | 桌面大屏下的首页布局与信息密度 |
 | [web-ui-demo.png](web-ui-demo.png) | 静态演示模式 | `file://` 双击打开、无后端时的示例数据流程 |
 | [web-ui-launch.png](web-ui-launch.png) | 一键启用启动页 | 后端/模型状态探测 + 一键进入主界面 |
 | [web-ui-launch-settings.png](web-ui-launch-settings.png) | 启动页 → 模型设置 | 一键启用后自动弹出模型设置弹层 |

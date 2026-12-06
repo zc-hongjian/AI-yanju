@@ -102,9 +102,9 @@ python check_llm.py               # 真实调用一次，确认 Key/Base URL/模
 
 ## 界面与用法
 
-> 2026-12 已完成视觉重做（浅色 Paper Studio 版，见
-> [开发文档/视觉重做CHANGELOG.md](开发文档/视觉重做CHANGELOG.md)）；下面截图与文案仍是
-> 重做前的旧版深色界面，`原型图/` 22 张新截图待重拍后更新。
+> 界面为 2026-12 视觉重做后的浅色 Paper Studio 版（见
+> [开发文档/视觉重做CHANGELOG.md](开发文档/视觉重做CHANGELOG.md)）；下面截图已按新 UI 重拍
+> （Chrome headless / CDP 驱动，来自真实运行页面）。
 
 ![首页：搜索式入口](原型图/web-ui.png)
 
