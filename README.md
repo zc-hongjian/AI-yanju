@@ -63,6 +63,9 @@ start.bat
 python web.py                     # 打开 http://127.0.0.1:8000
 ```
 
+> `start.bat` 会在 8000 被其他服务占用时自动改用下一个空闲端口，并打印“本次端口”；
+> 也可以手动指定：`set AGENT_WEB_PORT=8001` 后再运行。
+
 浏览器会打开**一键启用启动页**：点「🚀 一键启用」→ 进入主界面并**自动弹出模型设置**，
 填 Key（或点「跳过设置，直接进入」用离线模式）→ 输入问题 → 开始研究。
 
@@ -291,7 +294,7 @@ mock 流水线基线：成功率 100%、覆盖率 90%、支持率 100%、延迟 
 | --- | --- |
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL` | 模型接入；Key 留空进入离线模式 |
 | `AGENT_LLM_MODE` | `auto`（默认）/ `openai` / `offline` |
-| `AGENT_WEB_PORT` | 网页端口，默认 `8000` |
+| `AGENT_WEB_PORT` | 网页端口，默认 `8000`；`start.bat` 在端口被占用时会自动顺延到下一个空闲端口 |
 | `AGENT_CHECKPOINT_DB` / `AGENT_SESSIONS_DB` | 默认 `data/checkpoints.sqlite` / `data/sessions.sqlite` |
 | `AGENT_KB_DIR` / `AGENT_KB_INDEX` | 知识库目录（默认 `knowledge/`）/ 索引缓存（`data/kb_index.json`） |
 | `AGENT_LOG_DIR` / `AGENT_TRACE_DIR` | 日志与 trace 目录，默认 `logs` |
@@ -334,7 +337,7 @@ mock 流水线基线：成功率 100%、覆盖率 90%、支持率 100%、延迟 
 | `AGENT_OUTBOX_DIR` | dry-run 输出目录，默认 `outbox` |
 | `AGENT_LOG_DIR` | JSONL 日志目录，默认 `logs` |
 | `AGENT_AUTO_APPROVE` | `1` 时自动批准（仅演示/CI） |
-| `AGENT_WEB_PORT` | 网页端口，默认 `8000` |
+| `AGENT_WEB_PORT` | 网页端口，默认 `8000`；`start.bat` 在端口被占用时会自动顺延到下一个空闲端口 |
 | `AGENT_CHECKPOINT_DB` / `AGENT_SESSIONS_DB` | SQLite 路径（断点恢复 / 历史列表） |
 | `AGENT_TRACE_DIR` | Span 落盘目录，默认跟随 `AGENT_LOG_DIR` |
 | `AGENT_KB_DIR` / `AGENT_KB_INDEX` / `AGENT_KB_TOP_K` | 知识库目录 / 索引缓存 / 返回片段数 6 |
@@ -422,6 +425,13 @@ python evaluation/kb_check.py          # 6/6（只给 knowledge/、不联网）
 完整清单见 [PROJECT_SUMMARY.md](PROJECT_SUMMARY.md) §9。
 
 ## 常见问题
+
+**Q：双击 `start.bat` 后浏览器打不开 / 提示连接不到后端**
+常见原因是 **8000 端口已被别的本地服务占用**（例如另一个 FastAPI 项目），`web.py` 绑定失败退出。
+新版 `start.bat` 会自动从 8000 起找空闲端口，并在窗口里打印“本次端口”，按那个端口访问即可；
+也可以手动指定：`set AGENT_WEB_PORT=8001` 后运行 `start.bat`。
+若手动 `python web.py`，默认仍是 8000，需要先释放 8000 或自己设置环境变量。
+可访问 `http://127.0.0.1:<端口>/api/health` 确认后端是否起来。
 
 **Q：`ModuleNotFoundError: No module named 'fastapi'`**
 运行 `web.py` 的解释器不是项目 `.venv`。`web.py` 会自动尝试切到 `.venv`；手动方式：
