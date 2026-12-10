@@ -4087,7 +4087,8 @@
   }
 
   if (reportThreadId) {
-    loadReport(reportThreadId);
+    // 报告页也需要场景下拉数据，才能把 profile_id 显示成可读名称
+    loadProfiles().finally(() => loadReport(reportThreadId));
   } else {
   fetch("/api/health")
     .then((resp) => {
