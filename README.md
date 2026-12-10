@@ -459,8 +459,10 @@ python evaluation/kb_check.py          # 6/6（只给 knowledge/、不联网）
 - **Word 导出依赖可选包**：需要 `python-docx`（已写进 `requirements.txt`）；未安装时导出接口返回 503，其它功能不受影响。
 - **缓存/审计是运行产物**：`data/cache.sqlite`、`data/write_audit.sqlite` 会随使用增长，长期运行需要清理策略。
 - **报告 diff 只看正文**：不比较来源清单，且最多返回 200 行差异（超出会标记截断）。
-- **场景 profile 仍是 v1**：`auto` 为现状基线，`tech` 的 20 题评测集刚建立、尚未跑完全量真实评测；
-  报告字数上限、页数等参数可先用环境变量做消融，再回写 `config/profiles.json`。
+- **场景 profile 仍是 v1**：`auto` 为现状基线；`tech` 已跑完 20 题真实联网评测（见
+  [场景二评测结果.md](开发文档/场景二评测结果.md)）：成功 20/20，但官方源占比仅 5.7%、事实覆盖 37.5%、
+  平均 139.5s——瓶颈在官方站抓取（JS 空页/5xx）而非 profile 逻辑。报告字数、页数等参数仍可先用
+  环境变量做消融，再回写 `config/profiles.json`。
 
 完整清单见 [PROJECT_SUMMARY.md](PROJECT_SUMMARY.md) §9。
 

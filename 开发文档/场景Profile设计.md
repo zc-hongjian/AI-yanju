@@ -381,4 +381,5 @@ profile 定义见 4.3。除配置外，还需要以下代码/资产改动：
 | `tests/test_profiles.py` / `tests/test_profile_tech.py` / `tests/test_profile_ui.py` | 21 + 15 + 4 例，全绿（总计 349） |
 
 验收结果：`pytest -q` → **349 passed**；mock 跑 tech 评测集 3 题通过（profile_id/官方源/表格字段均已入库）；
-真实联网 smoke（T06）留档在 `evaluation/results/tech_real_smoke.*`（结果随网络/模型波动，不作为固定基线）。
+**20 题真实联网评测**见 [场景二评测结果.md](场景二评测结果.md)：成功 20/20，但官方源占比 5.7%、
+表格率 80%（对比题）、代码块率 60%、平均 139.5s——主要瓶颈是官方站抓取失败，不是 profile 逻辑。
