@@ -117,14 +117,23 @@ PLAN_SYSTEM = """你是一个专业的技术搜索专家。用户提出一个研
 提交方式：先输出子问题 JSON，再调用 search_web 工具 2~3 次，每次 query 填一个关键词组合；不要只在正文里写搜索词。"""
 
 
-def plan_user(question: str, context: str = "") -> str:
+def plan_user(question: str, context: str = "", profile: dict[str, Any] | None = None) -> str:
     prior = f"""
 
 上一轮研究上下文（用户正在追问，只用于避免重复检索，不要逐条复述）：
 {context.strip()}""" if context.strip() else ""
+    plan_cfg = (profile or {}).get("plan") or {}
+    wanted = int(plan_cfg.get("sub_questions") or 3)
+    queries = int(plan_cfg.get("max_queries") or 3)
+    extra = ""
+    if _profile_is_custom(profile):
+        intents = [str(item) for item in plan_cfg.get("query_intents") or [] if str(item).strip()]
+        extra = f"\n\n本次场景要求：拆解约 {wanted} 个子问题，输出不超过 {queries} 条检索词。"
+        if intents:
+            extra += "检索词需覆盖：" + "、".join(intents[:4]) + "。"
     return f"""用户问题：{question}{prior}
 
-请先拆解出 3~5 个子问题（JSON），再按规则生成 2~3 个搜索关键词组合，并通过 search_web 工具提交。"""
+请先拆解出 {wanted} 个子问题（JSON），再按规则生成 {queries} 个搜索关键词组合，并通过 search_web 工具提交。{extra}"""
 
 
 PLAN_JSON_SYSTEM = """你是一个专业的技术搜索专家。用户提出一个研究问题，你要把它转化为 2~3 个最适合在搜索引擎中使用的关键词组合。
@@ -168,6 +177,129 @@ SUMMARIZE_SYSTEM = """你是一个严谨的研究助理。你的任务是从给�
 confidence 取 0~1，表示该证据对研究问题的支持强度。"""
 
 
+def _profile_is_custom(profile: dict[str, Any] | None) -> bool:
+    """auto（或未指定）时返回 False：提示词保持现状，保证回归基线不变。"""
+    if not isinstance(profile, dict):
+        return False
+    return str(profile.get("id") or "auto") != "auto"
+
+
+def _profile_block(profile: dict[str, Any] | None) -> str:
+    """把 profile 的写作要求拼成提示词片段（auto 返回空串）。"""
+    if not _profile_is_custom(profile):
+        return ""
+    report = (profile or {}).get("report") or {}
+    parts: list[str] = []
+    instructions = str(report.get("instructions") or "").strip()
+    if instructions:
+        parts.append("【场景写作要求】" + instructions)
+    table_mode = str(report.get("table_mode") or "none")
+    if table_mode == "comparison":
+        parts.append("若问题是对比/选型类，必须输出 Markdown 对比表格（维度 × 对象，至少 3 个维度），单元格带 [S#] 角标。")
+    elif table_mode == "market":
+        parts.append("必须输出市场数据表（指标 | 数值 | 年份 | 口径/来源 | 引用），数字不得跨口径混写。")
+    elif table_mode == "matrix":
+        parts.append("必须输出多实体矩阵表（行 = 对象，列 = 指标），每个单元格带 [S#] 角标，缺数据写「未找到」。")
+    if report.get("keep_code_blocks"):
+        parts.append("代码片段必须用 ```语言 围栏保留，不省略、不改写、不省略关键参数。")
+    required = [str(item) for item in report.get("required_sections") or [] if str(item).strip()]
+    if required:
+        parts.append("必需小节：" + " / ".join(required) + "。")
+    return "\n".join(parts)
+
+
+def plan_system(profile: dict[str, Any] | None = None) -> str:
+    """检索规划 system prompt；auto/None 与现状完全一致。"""
+    if not _profile_is_custom(profile):
+        return PLAN_SYSTEM
+    plan_cfg = (profile or {}).get("plan") or {}
+    extra = [
+        f"本次场景要求：拆解约 {int(plan_cfg.get('sub_questions') or 3)} 个子问题，"
+        f"输出不超过 {int(plan_cfg.get('max_queries') or 3)} 条检索词。",
+    ]
+    if plan_cfg.get("ensure_official_site_query"):
+        extra.append("至少 1 条查询带 `site:` 官方文档限定（如 site:docs.langchain.com）。")
+    if plan_cfg.get("ensure_github_query"):
+        extra.append("至少 1 条查询指向 GitHub / Release / Changelog（版本与兼容性）。")
+    intents = [str(item) for item in plan_cfg.get("query_intents") or [] if str(item).strip()]
+    if intents:
+        extra.append("检索词需覆盖：" + "、".join(intents[:4]) + "。")
+    return PLAN_SYSTEM + "\n\n【场景检索要求】\n" + "\n".join(extra)
+
+
+def summarize_system(
+    schema: str = "default",
+    profile: dict[str, Any] | None = None,
+) -> str:
+    """证据抽取 system prompt；按场景追加结构化字段要求。"""
+    if schema in (None, "", "default") and not _profile_is_custom(profile):
+        return SUMMARIZE_SYSTEM
+    extra: list[str] = []
+    if schema == "tech":
+        extra.append(
+            "本场景是技术选型：每条证据额外输出 kind（api/config/version/benchmark/migration/opinion）、"
+            "version（文中出现的版本号，没有写空串）、applies_to（适用版本/平台/部署方式，没有写空串）。"
+            "代码与配置参数必须逐字保留在 quote 中。"
+        )
+    elif schema == "market":
+        extra.append(
+            "本场景是市场调研：每条证据额外输出 entity（公司/产品）、metric（指标名）、"
+            "value（数值）、unit（单位）、year（年份）、scope（口径）。没有数字的事实这些字段留空。"
+        )
+    elif schema == "invest":
+        extra.append(
+            "本场景是投资尽调：每条证据额外输出 entity（公司）、metric（财务/融资指标）、"
+            "value、unit、year、scope、source_type（official/filing/media）。"
+        )
+    elif schema == "academic":
+        extra.append(
+            "本场景是学术综述：每条证据额外输出 method（研究方法）、sample（样本/数据）、"
+            "conclusion（核心结论）、year（发表年份）。"
+        )
+    instructions = _profile_block(profile)
+    if instructions:
+        extra.append(instructions)
+    if not extra:
+        return SUMMARIZE_SYSTEM
+    return SUMMARIZE_SYSTEM + "\n\n【场景抽取要求】\n" + "\n".join(extra)
+
+
+def outline_system(profile: dict[str, Any] | None = None) -> str:
+    """大纲 system prompt；auto/None 与现状保持一致。"""
+    if not _profile_is_custom(profile):
+        return OUTLINE_SYSTEM
+    report = (profile or {}).get("report") or {}
+    parts = [f"中间按子问题分节，最多 {int(report.get('max_sections') or 3)} 节。"]
+    block = _profile_block(profile)
+    if block:
+        parts.append(block)
+    return OUTLINE_SYSTEM + "\n\n【场景大纲要求】\n" + "\n".join(parts)
+
+
+def draft_system(profile: dict[str, Any] | None = None) -> str:
+    """单次草稿 system prompt；auto/None 与现状一致。"""
+    if not _profile_is_custom(profile):
+        return DRAFT_SYSTEM
+    block = _profile_block(profile)
+    return DRAFT_SYSTEM + ("\n\n【场景写作要求】\n" + block if block else "")
+
+
+def draft_section_system(profile: dict[str, Any] | None = None) -> str:
+    """分节写作 system prompt；auto/None 与现状一致。"""
+    if not _profile_is_custom(profile):
+        return DRAFT_SECTION_SYSTEM
+    block = _profile_block(profile)
+    return DRAFT_SECTION_SYSTEM + ("\n\n【场景写作要求】\n" + block if block else "")
+
+
+def rewrite_system(profile: dict[str, Any] | None = None) -> str:
+    """重写 system prompt；auto/None 与现状一致。"""
+    if not _profile_is_custom(profile):
+        return REWRITE_SYSTEM
+    block = _profile_block(profile)
+    return REWRITE_SYSTEM + ("\n\n【场景写作要求】\n" + block if block else "")
+
+
 def _clip(text: str, limit: int) -> str:
     text = (text or "").strip()
     return text if len(text) <= limit else text[:limit] + "…"
@@ -184,12 +316,17 @@ def sources_block(sources: Iterable[dict[str, Any]], per_source: int = 1800) -> 
     return "\n\n".join(parts)
 
 
-def summarize_user(question: str, sources: Iterable[dict[str, Any]]) -> str:
+def summarize_user(
+    question: str,
+    sources: Iterable[dict[str, Any]],
+    profile: dict[str, Any] | None = None,
+) -> str:
+    extra = _profile_block(profile)
     return f"""【用户问题】：{question}
 
 【网页正文】（多个来源）：
 {sources_block(sources)}
-
+{extra + chr(10) if extra else ""}
 请按提取规则输出 JSON；如果所有来源都只是在介绍基本概念、回答不了用户问的步骤/方法/细节，直接返回空 evidence 数组。"""
 
 
@@ -295,8 +432,12 @@ def draft_user(
     evidence: Iterable[dict[str, Any]],
     sources: Iterable[dict[str, Any]],
     feedback: str = "",
+    profile: dict[str, Any] | None = None,
 ) -> str:
     revision = f"\n人工修改意见（上一版草稿）：{feedback}\n" if feedback else ""
+    report = (profile or {}).get("report") or {}
+    limit = int(report.get("max_chars") or 1000) if _profile_is_custom(profile) else 1000
+    extra = _profile_block(profile)
     return f"""【用户问题】：{question}
 {revision}
 【证据列表】（编号 S1、S2…，引用时必须使用这些编号）：
@@ -306,7 +447,7 @@ def draft_user(
 不能当作外部产品/框架/库的通用能力或行业事实）；`https://` 开头的是本次联网抓取的网页，
 外部产品特性/时效性内容优先引用网页。
 {comparison_instructions(question)}{controversy_instructions(question)}{market_instructions(question)}
-请按撰写要求输出 Markdown 研究报告（正文 ≤1000 字，同一事实全文最多出现两次），
+{extra + chr(10) if extra else ""}请按撰写要求输出 Markdown 研究报告（正文 ≤{limit} 字，同一事实全文最多出现两次），
 只输出「摘要 / 关键发现 / 局限与未证实」三个小节。"""
 
 
@@ -399,6 +540,7 @@ def outline_user(
     sub_questions: Iterable[str],
     evidence: Iterable[dict[str, Any]],
     uncovered: Iterable[str] = (),
+    profile: dict[str, Any] | None = None,
 ) -> str:
     sub_lines = "\n".join(f"- {item}" for item in sub_questions) or "（无）"
     cards = []
@@ -408,6 +550,7 @@ def outline_user(
         origin = "知识库" if str(item.get("source_url") or "").startswith("kb://") else "网页"
         cards.append(f"[S{idx}]（{kind}/{origin}）{claim}")
     missing = "\n".join(f"- {item}" for item in uncovered) or "（无）"
+    extra = _profile_block(profile)
     return f"""【研究问题】：{question}
 
 【子问题】：
@@ -419,7 +562,7 @@ def outline_user(
 【证据卡片】：
 {chr(10).join(cards) if cards else "（无证据）"}
 {comparison_instructions(question)}{controversy_instructions(question)}{market_instructions(question)}
-请设计大纲并输出 JSON。"""
+{extra + chr(10) if extra else ""}请设计大纲并输出 JSON。"""
 
 
 # ================================================================ 分节写作
@@ -447,10 +590,15 @@ def draft_section_user(
     *,
     previous_titles: Iterable[str] = (),
     feedback: str = "",
+    profile: dict[str, Any] | None = None,
 ) -> str:
     cards = numbered_evidence_block(evidence, section.get("evidence_ids") or None)
     prior = "、".join(previous_titles) or "（这是第一节）"
     revision = f"\n【人工修改意见】：{feedback}\n" if feedback else ""
+    section_chars = int(((profile or {}).get("report") or {}).get("section_chars") or 250)
+    if not _profile_is_custom(profile):
+        section_chars = 250
+    extra = _profile_block(profile)
     return f"""【研究问题】：{question}{revision}
 
 【本节标题】：{section.get('title', '')}
@@ -460,7 +608,7 @@ def draft_section_user(
 【本节可用证据】（编号即引用角标，只能使用这些编号）：
 {cards}
 {comparison_instructions(question)}{controversy_instructions(question)}{market_instructions(question)}
-请只输出本节正文（Markdown，不要标题行；本节 ≤250 字，不重复前面小节已写事实）。"""
+{extra + chr(10) if extra else ""}请只输出本节正文（Markdown，不要标题行；本节 ≤{section_chars} 字，不重复前面小节已写事实）。"""
 
 
 DRAFT_SUMMARY_SYSTEM = """你是一个资深的技术研究员，正在写研究报告的「摘要」。

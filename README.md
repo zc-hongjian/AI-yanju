@@ -5,7 +5,7 @@
 >
 > 14 节点 LangGraph 图 · 3 次 human-in-the-loop · 引用可回溯 · 断点恢复 · 可观测 Trace/成本 · 本地知识库 RAG
 
-**当前状态**：309 个测试全绿 · 9 项功能验收 9/9 · 知识库验收 6/6 · 真实联网 40 题评测已完成
+**当前状态**：340 个测试全绿 · 9 项功能验收 9/9 · 知识库验收 6/6 · 真实联网 40 题评测已完成
 
 ---
 
@@ -208,6 +208,39 @@ python check_llm.py               # 真实调用一次，确认 Key/Base URL/模
 
 ![知识库来源](原型图/web-ui-rag.png)
 
+## 场景 Profile（技术选型）
+
+同一张 14 节点图，通过 `config/profiles.json` 切换场景参数；**不传 profile 时行为与之前完全一致**。
+
+| profile | 定位 | 关键差异 |
+| --- | --- | --- |
+| `auto` | 现状基线 | 沿用现有技术/对比/市场/争议判定，报告 ≤1000 字 |
+| `tech` | 技术选型与开发指南 | 5 个子问题 / 5 条检索 / 6 页（硬上限 10）、官方站与 GitHub 查询兜底、官方域名加权、证据带 `kind/version`、报告 ≤1600 字、压缩保留代码块、对比题强制表格 |
+
+用法：
+
+```bash
+# 网页：请求里带 profile（不传则 auto）
+curl -X POST http://127.0.0.1:8000/api/research \
+  -H "Content-Type: application/json" \
+  -d '{"question":"Chroma 和 Milvus 怎么选型？","profile":"tech"}'
+
+# 命令行
+python main.py "Chroma 和 Milvus 怎么选型？" --profile tech
+
+# 全局默认（也可以按次覆盖）
+set AGENT_PROFILE=tech        # Windows
+export AGENT_PROFILE=tech     # bash
+```
+
+- 配置校验失败时启动告警并回退 `auto`，不会让服务起不来；未知 profile 的请求返回 `400`；
+- 数值优先级：显式环境变量（与内建默认不同）> profile > 内建默认。例如临时压测可设
+  `AGENT_REPORT_MAX_CHARS=400`，会覆盖 tech 的 1600；
+- 场景二评测集：`evaluation/datasets/tech_selection.jsonl`（20 题，官方域名/版本字段），
+  跑法 `python evaluation/run_eval.py --mode mock --tag tech_mock --profile tech --dataset evaluation/datasets/tech_selection.jsonl`。
+
+设计说明见 [开发文档/场景Profile设计.md](开发文档/场景Profile设计.md)。
+
 ## 架构与流程
 
 ```mermaid
@@ -387,7 +420,7 @@ mock 流水线基线：成功率 100%、覆盖率 90%、支持率 100%、延迟 
 ## 测试与验收
 
 ```bash
-pytest -q                              # 309 passed
+pytest -q                              # 340 passed
 python evaluation/acceptance_check.py  # 9/9（生成 FUNCTIONAL_ACCEPTANCE.md）
 python evaluation/kb_check.py          # 6/6（只给 knowledge/、不联网）
 ```
@@ -401,7 +434,7 @@ python evaluation/kb_check.py          # 6/6（只给 knowledge/、不联网）
 | [原型图/](原型图/) | 22 张页面原型/界面截图（含索引） |
 | [开发文档/](开发文档/) | 接口文档、前端契约、视觉重做需求、数据库设计、质量与可靠性设计、测试与验收、评测方法、优化记录、验收/评测报告 |
 | [frontend/](frontend/) · [backend/](backend/) | 前端/后端代码索引（代码仍在根目录） |
-| [tests/](tests/) | 47 个测试文件 / 309 用例 |
+| [tests/](tests/) | 49 个测试文件 / 340 用例 |
 | [PROJECT_SUMMARY.md](PROJECT_SUMMARY.md) | 项目快照（架构、能力矩阵、限制） |
 | [docs/](docs/) | 已迁移，仅指向 原型图/ |
 
@@ -421,6 +454,8 @@ python evaluation/kb_check.py          # 6/6（只给 knowledge/、不联网）
 - **Word 导出依赖可选包**：需要 `python-docx`（已写进 `requirements.txt`）；未安装时导出接口返回 503，其它功能不受影响。
 - **缓存/审计是运行产物**：`data/cache.sqlite`、`data/write_audit.sqlite` 会随使用增长，长期运行需要清理策略。
 - **报告 diff 只看正文**：不比较来源清单，且最多返回 200 行差异（超出会标记截断）。
+- **场景 profile 仍是 v1**：`auto` 为现状基线，`tech` 的 20 题评测集刚建立、尚未跑完全量真实评测；
+  报告字数上限、页数等参数可先用环境变量做消融，再回写 `config/profiles.json`。
 
 完整清单见 [PROJECT_SUMMARY.md](PROJECT_SUMMARY.md) §9。
 

@@ -1,0 +1,127 @@
+{
+  "version": 1,
+  "default_profile": "auto",
+  "profiles": {
+    "auto": {
+      "label": "自动（现状行为）",
+      "description": "不改变现有逻辑：技术/对比/市场/争议由既有规则判定",
+      "match": [],
+      "plan": {
+        "sub_questions": 3,
+        "max_queries": 3,
+        "query_intents": [],
+        "ensure_official_site_query": false,
+        "ensure_github_query": false
+      },
+      "retrieval": {
+        "max_pages": 3,
+        "max_pages_hard": 6,
+        "page_bonus": { "comparison": 1, "multihop": 1, "round": 1 },
+        "max_retrieval_rounds": 2,
+        "max_gap_queries": 2,
+        "coverage_min": 0.75,
+        "coverage_threshold": 0.6,
+        "fetch_concurrency": 3,
+        "search_concurrency": 1
+      },
+      "evidence": {
+        "max_cards": 20,
+        "extraction_schema": "default",
+        "snippet_fallback": true
+      },
+      "report": {
+        "max_chars": 1000,
+        "max_sections": 3,
+        "section_chars": 250,
+        "required_sections": ["摘要", "关键发现", "分析与推演", "局限与未证实"],
+        "table_mode": "none",
+        "keep_code_blocks": false,
+        "instructions": ""
+      },
+      "sources": {
+        "official_host_hints": [],
+        "research_host_hints": [],
+        "media_host_hints": [],
+        "domain_blacklist": [],
+        "date_strict": false
+      },
+      "tools": {
+        "enabled": ["search_web", "fetch_page", "summarize_sources", "send_email", "save_to_notion"]
+      },
+      "eval": { "dataset": "evaluation/dataset.jsonl" },
+      "export": { "formats": ["md", "docx"] }
+    },
+    "tech": {
+      "extends": "auto",
+      "label": "技术选型与开发指南",
+      "description": "面向开发者的技术雷达：官方文档优先、版本与参数准确、A/B/C 对比矩阵",
+      "match": ["LangChain", "LangGraph", "RAG", "向量数据库", "Chroma", "Milvus", "选型", "技术栈", "SDK", "API"],
+      "plan": {
+        "sub_questions": 5,
+        "max_queries": 5,
+        "query_intents": ["官方文档", "GitHub", "release notes", "benchmark"],
+        "ensure_official_site_query": true,
+        "ensure_github_query": true
+      },
+      "retrieval": {
+        "max_pages": 6,
+        "max_pages_hard": 10,
+        "page_bonus": { "comparison": 2, "multihop": 1, "round": 1 },
+        "max_retrieval_rounds": 2,
+        "max_gap_queries": 2,
+        "coverage_min": 0.75,
+        "coverage_threshold": 0.6,
+        "fetch_concurrency": 3,
+        "search_concurrency": 3
+      },
+      "evidence": {
+        "max_cards": 24,
+        "extraction_schema": "tech",
+        "snippet_fallback": true
+      },
+      "report": {
+        "max_chars": 1600,
+        "max_sections": 3,
+        "section_chars": 400,
+        "required_sections": ["摘要", "关键发现", "分析与推演", "局限与未证实"],
+        "table_mode": "comparison",
+        "keep_code_blocks": true,
+        "instructions": "读者是开发者。参数、配置、版本号、兼容性优先于评价；官方文档 > 官方博客 > 维护良好的社区文章 > 个人博客；代码片段保留语言标记；不确定的版本写「未注明」。"
+      },
+      "sources": {
+        "official_host_hints": [
+          "docs.langchain.com",
+          "python.langchain.com",
+          "langchain.com",
+          "github.com",
+          "raw.githubusercontent.com",
+          "pypi.org",
+          "npmjs.com",
+          "huggingface.co",
+          "modelcontextprotocol.io",
+          "docs.anthropic.com",
+          "platform.openai.com",
+          "milvus.io",
+          "docs.trychroma.com",
+          "trychroma.com",
+          "qdrant.tech",
+          "weaviate.io",
+          "docs.python.org",
+          "developer.mozilla.org",
+          "fastapi.tiangolo.com",
+          "pydantic.dev",
+          "readthedocs.io"
+        ],
+        "research_host_hints": ["arxiv.org", "wikipedia.org"],
+        "media_host_hints": [],
+        "domain_blacklist": [],
+        "date_strict": false
+      },
+      "tools": {
+        "enabled": ["search_web", "fetch_page", "summarize_sources", "send_email", "save_to_notion"]
+      },
+      "eval": { "dataset": "evaluation/datasets/tech_selection.jsonl" },
+      "export": { "formats": ["md", "docx"] }
+    }
+  }
+}

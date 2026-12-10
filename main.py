@@ -33,6 +33,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="自动批准草稿与写操作，仅用于演示/测试（等价 AGENT_AUTO_APPROVE=1）",
     )
     parser.add_argument("--thread-id", default=None, help="LangGraph checkpoint 的 thread_id")
+    parser.add_argument(
+        "--profile",
+        default="",
+        help="场景 profile id（见 config/profiles.json；默认 AGENT_PROFILE 或 auto）",
+    )
     parser.add_argument("--log-dir", default=None, help="JSONL 日志目录，默认 AGENT_LOG_DIR 或 logs")
     return parser.parse_args(argv)
 
@@ -55,7 +60,19 @@ def main(argv: list[str] | None = None) -> int:
 
     auto = args.auto or os.getenv("AGENT_AUTO_APPROVE", "0").strip().lower() in {"1", "true", "yes"}
     trace_id = uuid.uuid4().hex[:8]
-    state = new_state(question, trace_id=trace_id, log_dir=args.log_dir)
+    import profiles  # 延迟导入：--help / 无 profile 时不依赖配置文件
+
+    try:
+        profile = profiles.get(args.profile or None)
+    except profiles.ProfileNotFound as exc:
+        print(f"[失败] {exc}", file=sys.stderr)
+        return 2
+    state = new_state(
+        question,
+        trace_id=trace_id,
+        log_dir=args.log_dir,
+        profile=profile,
+    )
     graph = build_graph(build_checkpointer())
     thread_id = args.thread_id or f"research-{trace_id}"
     config = {"configurable": {"thread_id": thread_id}}

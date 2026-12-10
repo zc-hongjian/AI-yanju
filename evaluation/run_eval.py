@@ -48,6 +48,7 @@ from langgraph.types import Command  # noqa: E402
 import graph as graph_module  # noqa: E402
 import llm_client  # noqa: E402
 import mock_web  # noqa: E402
+import profiles  # noqa: E402
 import tools  # noqa: E402
 from state import new_state  # noqa: E402
 
@@ -74,13 +75,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-link-citations", action="store_true", help="消融：关闭引用可点击化")
     parser.add_argument("--no-sub-questions", action="store_true", help="消融：关闭问题拆解")
     parser.add_argument("--kb", action="store_true", help="启用本地知识库混合检索（默认关闭）")
+    parser.add_argument(
+        "--profile",
+        default="",
+        help="场景 profile id（如 tech）；默认读取 AGENT_PROFILE 或 auto",
+    )
+    parser.add_argument(
+        "--dataset",
+        default=str(DATASET),
+        help="评测集路径（默认 evaluation/dataset.jsonl；场景二用 evaluation/datasets/tech_selection.jsonl）",
+    )
     return parser.parse_args()
 
 
-def load_dataset(limit: int | None = None) -> list[dict[str, Any]]:
+def load_dataset(limit: int | None = None, path: str | Path | None = None) -> list[dict[str, Any]]:
+    source = Path(path) if path else DATASET
     entries = [
         json.loads(line)
-        for line in DATASET.read_text(encoding="utf-8").splitlines()
+        for line in source.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
     return entries[:limit] if limit else entries
@@ -97,10 +109,15 @@ def resume_value(payload: dict[str, Any]) -> dict[str, Any]:
     raise RuntimeError(f"未知 interrupt 类型：{kind!r}")
 
 
-def run_graph(question: str, *, trace_id: str) -> tuple[dict[str, Any], int]:
+def run_graph(
+    question: str,
+    *,
+    trace_id: str,
+    profile: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], int]:
     graph = graph_module.build_graph()
     config = {"configurable": {"thread_id": f"eval-{trace_id}"}}
-    state = new_state(question, trace_id=trace_id, log_dir=LOG_ROOT / trace_id)
+    state = new_state(question, trace_id=trace_id, log_dir=LOG_ROOT / trace_id, profile=profile)
     started = time.perf_counter()
     result = graph.invoke(state, config)
     interrupt_rounds = 0
@@ -129,6 +146,7 @@ def analyze(
     entry: dict[str, Any],
     result: dict[str, Any],
     elapsed_ms: int,
+    profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     final = result.get("final_output") or {}
     report = str(final.get("report") or "")
@@ -229,12 +247,22 @@ def analyze(
         fail_reason += "；" + "；".join(final_errors[:2])
     coverage_summary = final.get("coverage_summary") or {}
     verification = final.get("verification") or {}
+    hints = list(((profile or {}).get("sources") or {}).get("official_host_hints") or [])
+    official_sources = 0
+    for source in sources:
+        url = str(source.get("url") or "")
+        if hints and any(hint in url for hint in hints):
+            official_sources += 1
+    official_rate = official_sources / len(sources) if sources else 0.0
+    has_table = any(line.strip().startswith("|") for line in report.splitlines())
+    has_code_block = "```" in report
 
     return {
         "id": entry.get("id"),
         "category": entry.get("category"),
         "question": entry.get("question"),
         "mode": final.get("llm_mode", ""),
+        "profile_id": final.get("profile_id") or (profile or {}).get("id") or "",
         "status": status,
         "success": bool(success),
         "fail_reason": fail_reason,
@@ -253,6 +281,9 @@ def analyze(
         ],
         "evidence_count": len(evidence),
         "source_count": len(sources),
+        "official_source_rate": round(official_rate, 4),
+        "has_table": bool(has_table),
+        "has_code_block": bool(has_code_block),
         "sub_questions": len(sub_questions),
         # 研究质量闭环指标（P0）
         "sub_questions_covered": int(coverage_summary.get("covered") or 0),
@@ -344,6 +375,13 @@ def build_summary(tag: str, mode: str, records: list[dict[str, Any]], llm: str =
         "citation_trace_rate": _ratio(bullets_cited, bullets),
         "clickable_rate": _ratio(bullets_clickable, bullets),
         "all_clickable_rate": _ratio(sum(1 for rec in records if rec["all_clickable"]), total),
+        "profile_id": next((rec.get("profile_id") for rec in records if rec.get("profile_id")), ""),
+        "official_source_rate": _ratio(
+            sum(round(rec.get("official_source_rate", 0.0) * rec["source_count"]) for rec in records),
+            sum(rec["source_count"] for rec in records),
+        ),
+        "table_rate": _ratio(sum(1 for rec in records if rec.get("has_table")), total),
+        "code_block_rate": _ratio(sum(1 for rec in records if rec.get("has_code_block")), total),
         "tool_correct_rate": _ratio(sum(1 for rec in records if rec["tool_ok"]), total),
         "fact_coverage": _ratio(
             sum(rec.get("loose_covered_facts", 0) for rec in records),
@@ -427,8 +465,13 @@ def main() -> int:
         os.environ["AGENT_LINK_CITATIONS"] = "0"
     if args.no_sub_questions:
         os.environ["AGENT_PLAN_SUB_QUESTIONS"] = "0"
+    try:
+        profile = profiles.get(args.profile or None)
+    except profiles.ProfileNotFound as exc:
+        print(f"[失败] {exc}", file=sys.stderr)
+        return 2
 
-    dataset = load_dataset(args.limit)
+    dataset = load_dataset(args.limit, args.dataset)
     if args.ids.strip():
         wanted = {item.strip().upper() for item in args.ids.split(",") if item.strip()}
         dataset = [entry for entry in dataset if str(entry.get("id", "")).upper() in wanted]
@@ -447,8 +490,10 @@ def main() -> int:
         try:
             tools.reset_provider_breakers()
             llm_client.reset_llm()
-            result, elapsed_ms = run_graph(str(entry["question"]), trace_id=trace_id)
-            record = analyze(entry, result, elapsed_ms)
+            result, elapsed_ms = run_graph(
+                str(entry["question"]), trace_id=trace_id, profile=profile
+            )
+            record = analyze(entry, result, elapsed_ms, profile)
             record["interrupt_rounds"] = int(
                 sum(1 for log in (result.get("logs") or []) if log.get("tool_name") == "interrupt")
             )
@@ -458,11 +503,15 @@ def main() -> int:
                 "category": entry.get("category"),
                 "question": entry.get("question"),
                 "status": "exception",
+                "profile_id": (profile or {}).get("id") or "",
                 "success": False,
                 "fail_reason": f"{type(exc).__name__}: {exc}",
                 "report_chars": 0,
                 "evidence_count": 0,
                 "source_count": 0,
+                "official_source_rate": 0.0,
+                "has_table": False,
+                "has_code_block": False,
                 "sub_questions": 0,
                 "sub_questions_covered": 0,
                 "sub_questions_total": 0,

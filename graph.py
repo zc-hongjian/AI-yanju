@@ -33,6 +33,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 import cancel
+import profiles
 import prompts
 import rag
 import reporting
@@ -77,6 +78,112 @@ def _evidence_cards_enabled() -> bool:
 def _draft_review_enabled() -> bool:
     """消融开关：AGENT_DRAFT_REVIEW=0 时不做引用硬校验（保留指标但不重写）。"""
     return os.getenv("AGENT_DRAFT_REVIEW", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+# ---------------------------------------------------------------- 场景 Profile
+
+
+def _profile(state: ResearchState) -> dict[str, Any]:
+    """取本次运行的 profile 快照；旧 checkpoint/直接调用 new_state 时回退默认。"""
+    if isinstance(state, dict):
+        snapshot = state.get("profile")
+        if isinstance(snapshot, dict) and snapshot:
+            return snapshot
+    return profiles.get()
+
+
+def _profile_value(profile: dict[str, Any], dotted: str, default: Any) -> Any:
+    cursor: Any = profile
+    for part in dotted.split("."):
+        if not isinstance(cursor, dict) or part not in cursor:
+            return default
+        cursor = cursor[part]
+    return default if cursor is None else cursor
+
+
+def _env_first(env_name: str) -> str:
+    """显式环境变量优先于 profile（保持现有消融开关语义）。"""
+    raw = os.getenv(env_name)
+    return "" if raw is None else str(raw).strip()
+
+
+def _profile_int(state: ResearchState, dotted: str, env_name: str, default: int) -> int:
+    """取值顺序：显式 env（与内建默认不同）> profile > 内建默认。
+
+    `.env` 里常见的 `AGENT_MAX_PAGES=3` 这类“等于默认值”的配置会被忽略，
+    否则 profile 的 6 页永远生效不了；真正想全局压制的运维值（如 400）仍然优先。
+    """
+    raw = _env_first(env_name)
+    if raw:
+        try:
+            value = int(float(raw))
+            if value != default:
+                return value
+        except ValueError:
+            pass
+    try:
+        return int(_profile_value(_profile(state), dotted, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _profile_float(state: ResearchState, dotted: str, env_name: str, default: float) -> float:
+    raw = _env_first(env_name)
+    if raw:
+        try:
+            value = float(raw)
+            if value != default:
+                return value
+        except ValueError:
+            pass
+    try:
+        return float(_profile_value(_profile(state), dotted, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    """兼容测试里的桩 LLM：只有签名支持时才传新关键字参数。"""
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _profile_limits(state: ResearchState) -> dict[str, int]:
+    """一次性取出检索/写作的数字上限，避免散落的常量读取。"""
+    return {
+        "max_queries": _profile_int(state, "plan.max_queries", "AGENT_MAX_QUERIES", MAX_QUERIES),
+        "max_pages": _profile_int(state, "retrieval.max_pages", "AGENT_MAX_PAGES", MAX_PAGES),
+        "max_pages_hard": max(
+            _profile_int(state, "retrieval.max_pages", "AGENT_MAX_PAGES", MAX_PAGES),
+            _profile_int(state, "retrieval.max_pages_hard", "AGENT_MAX_PAGES_HARD", MAX_PAGES_HARD),
+        ),
+        "max_rounds": _profile_int(state, "retrieval.max_retrieval_rounds", "AGENT_MAX_RETRIEVAL_ROUNDS", MAX_RETRIEVAL_ROUNDS),
+        "max_gap_queries": _profile_int(state, "retrieval.max_gap_queries", "AGENT_MAX_GAP_QUERIES", MAX_GAP_QUERIES),
+        "max_cards": _profile_int(state, "evidence.max_cards", "AGENT_EVIDENCE_CARDS_MAX", MAX_EVIDENCE_CARDS),
+        "max_sections": _profile_int(state, "report.max_sections", "AGENT_DRAFT_SECTIONS_MAX", MAX_DRAFT_SECTIONS),
+    }
+
+
+def _profile_instructions(state: ResearchState) -> dict[str, Any]:
+    """给提示词用的 profile 文案（不参与逻辑判断，纯写作约束）。"""
+    profile = _profile(state)
+    report = profile.get("report") or {}
+    return {
+        "instructions": str(report.get("instructions") or ""),
+        "max_chars": int(report.get("max_chars") or 1000),
+        "section_chars": int(report.get("section_chars") or 250),
+        "table_mode": str(report.get("table_mode") or "none"),
+        "keep_code_blocks": bool(report.get("keep_code_blocks")),
+        "required_sections": list(report.get("required_sections") or []),
+        "extraction_schema": str((profile.get("evidence") or {}).get("extraction_schema") or "default"),
+        "official_host_hints": list((profile.get("sources") or {}).get("official_host_hints") or []),
+        "research_host_hints": list((profile.get("sources") or {}).get("research_host_hints") or []),
+        "media_host_hints": list((profile.get("sources") or {}).get("media_host_hints") or []),
+        "domain_blacklist": list((profile.get("sources") or {}).get("domain_blacklist") or []),
+    }
+
 
 COMPARISON_RE = re.compile(r"对比|比较|区别|差异|优劣|优缺点|哪个更|vs\b|VS\b", re.I)
 MULTIHOP_RE = re.compile(r"为什么|如何|怎么|步骤|流程|机制|原理|分别|哪些因素|前置条件", re.I)
@@ -266,24 +373,38 @@ def _has_project_context(question: str, plan: dict[str, Any]) -> bool:
 
 
 def _page_target(state: ResearchState) -> int:
-    """按问题类型与检索轮次自适应抓取页数（仍受 MAX_PAGES_HARD 约束）。
+    """按问题类型与检索轮次自适应抓取页数（受 profile 的 max_pages_hard 约束）。
 
     对比/多跳类问题天然需要更多来源，首轮 3 页经常只够覆盖一方；
-    补检轮再 +1，但最多 MAX_PAGES_HARD 页，避免无限膨胀。
+    补检轮再 +1，但最多硬上限页，避免无限膨胀。
     """
     question = str(state.get("research_question") or "")
     sub_questions = " ".join(str(q) for q in (state.get("plan") or {}).get("sub_questions") or [])
     text = f"{question} {sub_questions}"
-    target = MAX_PAGES
+    limits = _profile_limits(state)
+    bonus = _profile_value(_profile(state), "retrieval.page_bonus", {}) or {}
+    try:
+        comparison_bonus = int(bonus.get("comparison", 1))
+        multihop_bonus = int(bonus.get("multihop", 1))
+        round_bonus = int(bonus.get("round", 1))
+    except (TypeError, ValueError):
+        comparison_bonus, multihop_bonus, round_bonus = 1, 1, 1
+    target = limits["max_pages"]
     if COMPARISON_RE.search(text):
-        target += 1
+        target += comparison_bonus
     if MULTIHOP_RE.search(text):
-        target += 1
-    target += min(1, int(state.get("retrieval_round") or 0))
-    return max(1, min(MAX_PAGES_HARD, target))
+        target += multihop_bonus
+    target += min(round_bonus, int(state.get("retrieval_round") or 0))
+    return max(1, min(limits["max_pages_hard"], target))
 
 
-def _rank_bonus(hit: dict[str, Any], terms: list[str], *, how: bool = False) -> float:
+def _rank_bonus(
+    hit: dict[str, Any],
+    terms: list[str],
+    *,
+    how: bool = False,
+    profile: dict[str, Any] | None = None,
+) -> float:
     """检索结果重排：问题词命中 + 官方/文档站点先验，避免完全按搜索引擎顺序抓。
 
     How 类问题额外加权官方文档内页、降低“站点首页/文档目录页”的优先级——
@@ -298,7 +419,13 @@ def _rank_bonus(hit: dict[str, Any], terms: list[str], *, how: bool = False) -> 
         matched = sum(1 for term in terms if term in text)
         bonus += min(0.3, 0.05 * matched)
     host = (urlparse(url).hostname or "").lower()
-    official = any(hint in host for hint in OFFICIAL_HOST_HINTS)
+    hints = list(((profile or {}).get("sources") or {}).get("official_host_hints") or []) or list(
+        OFFICIAL_HOST_HINTS
+    )
+    blacklist = list(((profile or {}).get("sources") or {}).get("domain_blacklist") or [])
+    if any(item and item in host for item in blacklist):
+        return -1.0
+    official = any(hint in host for hint in hints)
     if official:
         bonus += 0.15
     path = (urlparse(url).path or "").lower()
@@ -449,11 +576,14 @@ HOW_CODE_QUERY_HINTS = ("代码示例", "示例代码", "code example", "example
 
 
 def _ensure_how_queries(
-    question: str, queries: list[dict[str, Any]]
+    question: str,
+    queries: list[dict[str, Any]],
+    *,
+    limit: int = MAX_QUERIES,
 ) -> list[dict[str, Any]]:
     """How 类问题强制补两类查询：代码示例 + 官方站 site: 限定。
 
-    保证最终是「1 条宽泛 + 1 条代码示例 + 1 条 site:」共 MAX_QUERIES 条；
+    保证最终是「1 条宽泛 + 1 条代码示例 + 1 条 site:」共 limit 条；
     ``site:`` 查询 0 结果时由搜索节点自动回退成无 site: 版本，所以不会白占额度。
     """
     if not is_how_question(question):
@@ -510,7 +640,7 @@ def _ensure_how_queries(
             continue
         seen_queries.add(key)
         deduped.append(item)
-    return deduped[:MAX_QUERIES]
+    return deduped[: max(1, limit)]
 
 
 def _has_cjk(text: str) -> bool:
@@ -548,7 +678,7 @@ MEDIA_HOST_HINTS = (
 )
 
 
-def _source_type(url: str) -> str:
+def _source_type(url: str, profile: dict[str, Any] | None = None) -> str:
     """证据来源类型：official / research / media / project / other，供报告判断证据强度。"""
     raw = str(url or "").lower()
     if raw.startswith("kb://"):
@@ -556,17 +686,24 @@ def _source_type(url: str) -> str:
     host = (urlparse(raw).hostname or "").lower()
     if not host:
         return "other"
-    if any(hint in host for hint in OFFICIAL_HOST_HINTS) or host.endswith((".gov", ".edu", ".gov.cn")):
+    sources = (profile or {}).get("sources") or {}
+    official_hints = list(sources.get("official_host_hints") or []) or list(OFFICIAL_HOST_HINTS)
+    research_hints = list(sources.get("research_host_hints") or []) or list(RESEARCH_HOST_HINTS)
+    media_hints = list(sources.get("media_host_hints") or []) or list(MEDIA_HOST_HINTS)
+    if any(hint in host for hint in official_hints) or host.endswith((".gov", ".edu", ".gov.cn")):
         return "official"
-    if any(hint in host for hint in RESEARCH_HOST_HINTS):
+    if any(hint in host for hint in research_hints):
         return "research"
-    if any(hint in host for hint in MEDIA_HOST_HINTS):
+    if any(hint in host for hint in media_hints):
         return "media"
     return "other"
 
 
 def _ensure_intent_queries(
-    question: str, queries: list[dict[str, Any]]
+    question: str,
+    queries: list[dict[str, Any]],
+    *,
+    limit: int = MAX_QUERIES,
 ) -> list[dict[str, Any]]:
     """争议/市场类问题补意图词，并让中文问题至少有一条中文查询。
 
@@ -596,11 +733,69 @@ def _ensure_intent_queries(
         if not any(term in haystack for term in intent.split()):
             base = str(merged[0].get("query") or question)
             candidate = {"query": f"{base} {intent}", "max_results": 5}
-            if len(merged) < MAX_QUERIES:
+            if len(merged) < limit:
                 merged.append(candidate)
             else:
                 merged[-1] = candidate
-    return merged[:MAX_QUERIES]
+    return merged[: max(1, limit)]
+
+
+def _ensure_profile_queries(
+    question: str,
+    queries: list[dict[str, Any]],
+    profile: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """按 profile 追加官方站 / GitHub / 场景意图词查询（auto 下不生效）。
+
+    与 ``_ensure_intent_queries`` 分开：后者保持现状行为（市场/争议意图词），
+    这里只做“场景配置要求”的补充，避免影响 auto 的回归基线。
+    """
+    plan_cfg = (profile or {}).get("plan") or {}
+    try:
+        limit = int(plan_cfg.get("max_queries") or MAX_QUERIES)
+    except (TypeError, ValueError):
+        limit = MAX_QUERIES
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in queries:
+        query = str((item or {}).get("query") or "").strip()
+        if not query or query.lower() in seen:
+            continue
+        seen.add(query.lower())
+        merged.append(dict(item))
+    if not merged:
+        merged = [{"query": question, "max_results": 5}]
+    base = str(merged[0].get("query") or question)
+    haystack = " ".join(str(item.get("query") or "").lower() for item in merged)
+
+    def _push(query: str) -> None:
+        if len(merged) >= limit:
+            merged[-1] = {"query": query, "max_results": 5}
+        else:
+            merged.append({"query": query, "max_results": 5})
+
+    if plan_cfg.get("ensure_official_site_query") and "site:" not in haystack:
+        site = framework_site(question) or "github.com"
+        _push(f"{base} site:{site}")
+        haystack += f" site:{site}"
+    if plan_cfg.get("ensure_github_query") and "github" not in haystack and "release" not in haystack:
+        _push(f"{base} GitHub release changelog")
+        haystack += " github release"
+    intents = [str(item).strip() for item in plan_cfg.get("query_intents") or [] if str(item).strip()]
+    if intents:
+        missing = [item for item in intents if item.lower() not in haystack]
+        if missing:
+            _push(f"{base} {' '.join(missing[:2])}")
+    # 重新去重并截断（_push 替换末条可能产生重复）
+    deduped: list[dict[str, Any]] = []
+    seen_queries: set[str] = set()
+    for item in merged:
+        query = str(item.get("query") or "").strip()
+        if not query or query.lower() in seen_queries:
+            continue
+        seen_queries.add(query.lower())
+        deduped.append(item)
+    return deduped[: max(1, limit)]
 
 
 def _merge_hits(existing: list[dict[str, Any]], new_hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -645,13 +840,31 @@ def plan_research(state: ResearchState) -> dict[str, Any]:
     sl = StepLog(state)
     question = str(state.get("research_question") or "")
     llm = get_llm()
+    profile = _profile(state)
+    limits = _profile_limits(state)
     history = str(state.get("history_context") or "").strip()
     errors = list(state.get("errors") or [])
     search_schema = [s for s in tools.TOOL_SCHEMAS if s["function"]["name"] == "search_web"]
     start = time.perf_counter()
     status, error = "ok", None
     try:
-        plan = llm.plan_research(question, tools=search_schema, context=history)
+        plan_kwargs: dict[str, Any] = {"tools": search_schema, "context": history}
+        if _supports_kwarg(llm.plan_research, "profile"):
+            plan_kwargs["profile"] = profile
+        plan = llm.plan_research(question, **plan_kwargs)
+    except TypeError:
+        # 兼容旧桩对象：不支持 profile/context 关键字时退回原调用方式
+        try:
+            plan = llm.plan_research(question, tools=search_schema)
+        except Exception as exc:  # noqa: BLE001 - 规划失败要降级而不是崩
+            plan = {
+                "queries": [{"query": question, "max_results": 5}],
+                "focus": question,
+                "rationale": "LLM 规划失败，降级为直接检索原问题",
+                "provider": "fallback",
+            }
+            status, error = "degraded", f"检索规划失败：{exc}"
+            errors.append({"node": "plan_research", "type": "llm_error", "error": str(exc)})
     except Exception as exc:  # noqa: BLE001 - 规划失败要降级而不是崩
         plan = {
             "queries": [{"query": question, "max_results": 5}],
@@ -662,8 +875,14 @@ def plan_research(state: ResearchState) -> dict[str, Any]:
         status, error = "degraded", f"检索规划失败：{exc}"
         errors.append({"node": "plan_research", "type": "llm_error", "error": str(exc)})
     # How 类问题：保证「代码示例 + 官方站 site:」两类查询（site: 0 结果时搜索节点会自动回退）
-    plan["queries"] = _ensure_how_queries(question, list(plan.get("queries") or []))
-    plan["queries"] = _ensure_intent_queries(question, list(plan.get("queries") or []))
+    plan["queries"] = _ensure_how_queries(
+        question, list(plan.get("queries") or []), limit=limits["max_queries"]
+    )
+    plan["queries"] = _ensure_intent_queries(
+        question, list(plan.get("queries") or []), limit=limits["max_queries"]
+    )
+    # 场景 profile 的补充查询（官方站 / GitHub / 意图词）；auto 下两开关为 false，不改变现状
+    plan["queries"] = _ensure_profile_queries(question, list(plan.get("queries") or []), profile)
     latency = _elapsed_ms(start)
     queries = plan.get("queries") or []
     sub_questions = plan.get("sub_questions") or []
@@ -672,7 +891,7 @@ def plan_research(state: ResearchState) -> dict[str, Any]:
         input_summary=question,
         output_summary=(
             f"子问题 {len(sub_questions)} 个；{len(queries)} 条查询；"
-            f"provider={plan.get('provider')}；{summarize_text(queries, 60)}"
+            f"profile={profile.get('id', '')}；provider={plan.get('provider')}；{summarize_text(queries, 60)}"
         ),
         status=status,
         latency_ms=latency,
@@ -685,14 +904,15 @@ def plan_research(state: ResearchState) -> dict[str, Any]:
 def search_web_node(state: ResearchState) -> dict[str, Any]:
     sl = StepLog(state)
     plan = state.get("plan") or {}
+    limits = _profile_limits(state)
     existing_results = list(state.get("search_results") or [])
     gap_queries = list(state.get("gap_queries") or [])
     round_no = int(state.get("retrieval_round") or 0)
     if gap_queries:
         # 第二轮：只搜 check_coverage 指出的缺口，不再重复首轮 query
-        queries = gap_queries[:MAX_GAP_QUERIES]
+        queries = gap_queries[: limits["max_gap_queries"]]
     else:
-        queries = list(plan.get("queries") or [])[:MAX_QUERIES]
+        queries = list(plan.get("queries") or [])[: limits["max_queries"]]
     if not queries:
         queries = [{"query": state.get("research_question", ""), "max_results": 5}]
     results: list[dict[str, Any]] = []
@@ -807,13 +1027,16 @@ def search_web_node(state: ResearchState) -> dict[str, Any]:
 
 
 # ================================================================ 节点 4：抓正文
-def _fetch_concurrency() -> int:
+def _fetch_concurrency(state: ResearchState | None = None) -> int:
     """并发抓取页数：默认 3；设 1 可完全退回串行行为（对比/排障用）。"""
-    try:
-        value = int(os.getenv("AGENT_FETCH_CONCURRENCY", "3"))
-    except ValueError:
-        value = 3
-    return max(1, min(value, 6))
+    if state is None:
+        try:
+            value = int(os.getenv("AGENT_FETCH_CONCURRENCY", "3"))
+        except ValueError:
+            value = 3
+        return max(1, min(value, 6))
+    value = _profile_int(state, "retrieval.fetch_concurrency", "AGENT_FETCH_CONCURRENCY", 3)
+    return max(1, min(value, 8))
 
 
 def _fetch_batch(batch: list[dict[str, Any]], workers: int) -> list[Any]:
@@ -838,6 +1061,7 @@ def fetch_pages_node(state: ResearchState) -> dict[str, Any]:
     seen_fingerprints.discard("")
 
     plan = state.get("plan") or {}
+    profile = _profile(state)
     how_question = is_how_question(str(state.get("research_question") or ""))
     terms = coverage_terms(
         f"{state.get('research_question') or ''} " + " ".join(str(q) for q in plan.get("sub_questions") or [])
@@ -848,7 +1072,8 @@ def fetch_pages_node(state: ResearchState) -> dict[str, Any]:
             for hit in state.get("search_results") or []
             if str(hit.get("url") or "").strip() not in fetched_urls
         ),
-        key=lambda hit: float(hit.get("score") or 0) + _rank_bonus(hit, terms, how=how_question),
+        key=lambda hit: float(hit.get("score") or 0)
+        + _rank_bonus(hit, terms, how=how_question, profile=profile),
         reverse=True,
     )
     pages: list[dict[str, Any]] = list(existing_pages)
@@ -866,7 +1091,7 @@ def fetch_pages_node(state: ResearchState) -> dict[str, Any]:
     failed_hosts: set[str] = set()
     skipped_same_host = 0
     skipped_duplicate = 0
-    concurrency = _fetch_concurrency()
+    concurrency = _fetch_concurrency(state)
     cursor = 0
     while cursor < len(candidates):
         if len(pages) >= page_target:
@@ -994,7 +1219,9 @@ def fetch_pages_node(state: ResearchState) -> dict[str, Any]:
             output_summary="没有新的候选 URL 可抓取（本轮全部是已抓取页面）",
             status="skipped",
         )
-    if len(pages) < page_target:
+    if len(pages) < page_target and bool(
+        _profile_value(profile, "evidence.snippet_fallback", True)
+    ):
         # 页面不够时用搜索引擎摘要补齐：零页时不再交白卷，只有 1 页时也能多几条线索。
         # 补入的页面带 snippet_only=True，报告会逐条/汇总标注“仅摘要、需复核原文”。
         fetched_urls = {str(page.get("url") or "").strip() for page in pages}
@@ -1233,6 +1460,9 @@ def summarize_sources_node(state: ResearchState) -> dict[str, Any]:
     pages = state.get("fetched_pages") or []
     errors = list(state.get("errors") or [])
     retry_counts = dict(state.get("retry_counts") or {})
+    profile = _profile(state)
+    limits = _profile_limits(state)
+    schema = _profile_instructions(state)["extraction_schema"]
     if not pages:
         sl.add(
             node_name="summarize_sources",
@@ -1264,9 +1494,10 @@ def summarize_sources_node(state: ResearchState) -> dict[str, Any]:
     notes: list[str] = []
     mode = "none"
     if sources:
-        result = tools.call_tool(
-            "summarize_sources", {"sources": sources, "research_question": question}
-        )
+        payload: dict[str, Any] = {"sources": sources, "research_question": question}
+        if schema and schema != "default":
+            payload["extraction_schema"] = schema
+        result = tools.call_tool("summarize_sources", payload)
         retry_counts["summarize_sources"] = (
             retry_counts.get("summarize_sources", 0) + max(0, result.attempts - 1)
         )
@@ -1327,9 +1558,10 @@ def summarize_sources_node(state: ResearchState) -> dict[str, Any]:
                 f"其中 {len(snippet_pages)} 个来源未抓取到正文，证据仅来自搜索摘要（需打开原文复核）"
             )
     # 证据来源类型：official / research / media / project，供报告写“证据强度”与数字口径判断
+    profile = _profile(state)
     for item in raw_evidence:
         if isinstance(item, dict):
-            item["source_type"] = _source_type(str(item.get("source_url") or ""))
+            item["source_type"] = _source_type(str(item.get("source_url") or ""), profile)
     # P0：claim 级校验——只保留“结论能被引文支持（或部分支持）”的证据，
     # 明显外推/无关的条目从证据列表移除并记录，避免进入报告。
     evidence, verification = verify_evidence(raw_evidence)
@@ -1347,7 +1579,7 @@ def summarize_sources_node(state: ResearchState) -> dict[str, Any]:
             if str(item).strip()
         ]
         evidence, card_stats = reporting.enrich_evidence(
-            evidence, sub_questions, max_items=MAX_EVIDENCE_CARDS
+            evidence, sub_questions, max_items=max(8, min(30, limits["max_cards"]))
         )
         if card_stats.get("deduped"):
             note = (note + f"；合并 {card_stats['deduped']} 条重复证据").lstrip("；")
@@ -1404,19 +1636,27 @@ def check_coverage(state: ResearchState) -> dict[str, Any]:
             gap_queries=[],
         )
 
-    coverage, summary = compute_coverage(sub_questions, evidence, threshold=COVERAGE_THRESHOLD)
+    coverage, summary = compute_coverage(
+        sub_questions,
+        evidence,
+        threshold=_profile_float(
+            state, "retrieval.coverage_threshold", "AGENT_COVERAGE_THRESHOLD", COVERAGE_THRESHOLD
+        ),
+    )
+    limits = _profile_limits(state)
+    min_rate = _profile_float(state, "retrieval.coverage_min", "AGENT_COVERAGE_MIN", COVERAGE_MIN_RATE)
     rate = float(summary.get("rate") or 0.0)
     existing_queries = [str((item or {}).get("query") or "") for item in plan.get("queries") or []]
-    can_gap = round_no + 1 < MAX_RETRIEVAL_ROUNDS and bool(evidence or state.get("fetched_pages"))
+    can_gap = round_no + 1 < limits["max_rounds"] and bool(evidence or state.get("fetched_pages"))
     gaps = (
         gap_queries_for(
             coverage,
             question=str(state.get("research_question") or ""),
             existing_queries=existing_queries,
-            limit=MAX_GAP_QUERIES,
+            limit=limits["max_gap_queries"],
             max_results=6,
         )
-        if can_gap and rate < COVERAGE_MIN_RATE
+        if can_gap and rate < min_rate
         else []
     )
     detail = f"覆盖 {summary.get('covered', 0)}/{summary.get('total', 0)} 子问题（{rate:.0%}）"
@@ -1425,7 +1665,7 @@ def check_coverage(state: ResearchState) -> dict[str, Any]:
             node_name="check_coverage",
             input_summary=f"{len(sub_questions)} 个子问题；第 {round_no + 1} 轮检索后",
             output_summary=(
-                f"{detail}，低于阈值 {COVERAGE_MIN_RATE:.0%}；"
+                f"{detail}，低于阈值 {min_rate:.0%}；"
                 f"发起第 {round_no + 2} 轮补检：{summarize_text([g['query'] for g in gaps], 90)}"
             ),
             status="degraded",
@@ -1442,11 +1682,11 @@ def check_coverage(state: ResearchState) -> dict[str, Any]:
         node_name="check_coverage",
         input_summary=f"{len(sub_questions)} 个子问题；第 {round_no + 1} 轮检索后",
         output_summary=(
-            f"{detail}，达到阈值 {COVERAGE_MIN_RATE:.0%}"
-            if rate >= COVERAGE_MIN_RATE
+            f"{detail}，达到阈值 {min_rate:.0%}"
+            if rate >= min_rate
             else f"{detail}，未达阈值但已无补检轮次/可用 query"
         ),
-        status="ok" if rate >= COVERAGE_MIN_RATE else "degraded",
+        status="ok" if rate >= min_rate else "degraded",
     )
     return sl.updates(coverage=coverage, coverage_summary=summary, gap_queries=[])
 
@@ -1480,15 +1720,19 @@ def plan_outline(state: ResearchState) -> dict[str, Any]:
     start = time.perf_counter()
 
     llm = get_llm()
+    profile = _profile(state)
+    limits = _profile_limits(state)
+    max_sections = max(1, min(5, limits["max_sections"]))
+    outline_fn = getattr(llm, "plan_outline", None)
+    outline_kwargs: dict[str, Any] = {
+        "uncovered": uncovered,
+        "max_sections": max_sections,
+    }
+    if callable(outline_fn) and _supports_kwarg(outline_fn, "profile"):
+        outline_kwargs["profile"] = profile
     outline = (
-        llm.plan_outline(
-            question,
-            sub_questions,
-            evidence,
-            uncovered=uncovered,
-            max_sections=MAX_DRAFT_SECTIONS,
-        )
-        if callable(getattr(llm, "plan_outline", None))
+        outline_fn(question, sub_questions, evidence, **outline_kwargs)
+        if callable(outline_fn)
         else None
     )
     if not outline:
@@ -1497,7 +1741,7 @@ def plan_outline(state: ResearchState) -> dict[str, Any]:
             sub_questions,
             evidence,
             uncovered=uncovered,
-            max_content_sections=MAX_DRAFT_SECTIONS,
+            max_content_sections=max_sections,
         )
     sections = list(outline.get("sections") or [])
     # 有独立小节的子问题不算“未覆盖”
@@ -1598,12 +1842,15 @@ def draft_report(state: ResearchState) -> dict[str, Any]:
     errors = list(state.get("errors") or [])
     start = time.perf_counter()
     llm = get_llm()
+    profile = _profile(state)
     draft_kwargs: dict[str, Any] = {"feedback": feedback_text}
     try:
         if "outline" in inspect.signature(llm.draft_report).parameters:
             draft_kwargs["outline"] = outline
     except (TypeError, ValueError):  # 内建/桩对象签名不可读时按新接口调用
         draft_kwargs["outline"] = outline
+    if _supports_kwarg(llm.draft_report, "profile"):
+        draft_kwargs["profile"] = profile
     raw, mode = llm.draft_report(question, evidence, sources, **draft_kwargs)
     draft, dropped_urls = _sanitize_report(raw, sources, evidence)
     if dropped_urls:
@@ -1648,6 +1895,14 @@ def draft_review(state: ResearchState) -> dict[str, Any]:
     comparison = prompts.is_comparison_question(question)
     controversy = prompts.is_controversy_question(question)
     market = prompts.is_market_question(question)
+    profile = _profile(state)
+    validate_kwargs: dict[str, Any] = {
+        "question": question,
+        "comparison": comparison,
+        "controversy": controversy,
+        "market": market,
+        "profile": profile,
+    }
     sources = _sources_from_pages(state.get("fetched_pages") or [])
     outline = state.get("outline") or {}
     coverage_summary = state.get("coverage_summary") or {}
@@ -1695,7 +1950,7 @@ def draft_review(state: ResearchState) -> dict[str, Any]:
     if controversy:
         raw, balance_fixes = reporting.ensure_controversy_balance(raw)
         pre_fixes.extend(balance_fixes)
-    first = reporting.validate_draft(raw, evidence, question=question, comparison=comparison, controversy=controversy, market=market)
+    first = reporting.validate_draft(raw, evidence, **validate_kwargs)
     issues = list(first["issues"])
     rewrites = 0
     rejected = 0
@@ -1707,12 +1962,15 @@ def draft_review(state: ResearchState) -> dict[str, Any]:
     if issues and need_rewrite and MAX_DRAFT_REWRITES and callable(rewriter):
         best_raw, best_count = raw, len(issues)
         for _ in range(MAX_DRAFT_REWRITES):
-            before = reporting.validate_draft(best_raw, evidence, question=question, comparison=comparison, controversy=controversy, market=market)
-            candidate = rewriter(question, best_raw, before["issues"])
+            before = reporting.validate_draft(best_raw, evidence, **validate_kwargs)
+            rewrite_kwargs: dict[str, Any] = {}
+            if _supports_kwarg(rewriter, "profile"):
+                rewrite_kwargs["profile"] = profile
+            candidate = rewriter(question, best_raw, before["issues"], **rewrite_kwargs)
             if not candidate or not candidate.strip():
                 break
             candidate = candidate.strip()
-            count = len(reporting.validate_draft(candidate, evidence, question=question, comparison=comparison, controversy=controversy, market=market)["issues"])
+            count = len(reporting.validate_draft(candidate, evidence, **validate_kwargs)["issues"])
             rewrites += 1
             if count < best_count:
                 best_raw, best_count = candidate, count
@@ -1724,12 +1982,17 @@ def draft_review(state: ResearchState) -> dict[str, Any]:
                 rejected += 1
                 break
         raw = best_raw
+    # 模型重写可能把自动补的市场数据表删掉：重写后再补一次（实测会留下 missing_market_table）
+    if market:
+        raw, rewrite_table_fixes = reporting.ensure_market_table(raw, evidence)
+        pre_fixes.extend(rewrite_table_fixes)
     raw, fixes = reporting.repair_draft(raw, evidence, uncovered=uncovered)
     fixes = pre_fixes + fixes
-    # 字数硬约束：模型经常忽略“≤1000 字”，这里用确定性后处理压到上限内
-    # （保留必需小节与最多一个对比表格，重复事实最多两次）。
-    if reporting.report_chars(raw) > reporting.report_char_limit():
-        raw, trim_fixes = reporting.compact_report(raw)
+    # 字数硬约束：模型经常忽略字数上限，这里用确定性后处理压到上限内
+    # （保留必需小节、最多一个表格、可选代码块，重复事实最多两次）。
+    report_limit = reporting.report_char_limit(profile)
+    if reporting.report_chars(raw) > report_limit:
+        raw, trim_fixes = reporting.compact_report(raw, limit=report_limit, profile=profile)
         fixes.extend(trim_fixes)
     # 压缩可能把“未找到另一方观点”的说明裁掉，这里再兜一次（争议类不能丢这个诚实声明）
     if controversy:
@@ -1746,7 +2009,7 @@ def draft_review(state: ResearchState) -> dict[str, Any]:
     else:
         final_claim_fixes = []
     fixes.extend(final_number_fixes + final_year_fixes + final_table_fixes + final_claim_fixes)
-    final = reporting.validate_draft(raw, evidence, question=question, comparison=comparison, controversy=controversy, market=market)
+    final = reporting.validate_draft(raw, evidence, **validate_kwargs)
     draft, dropped_urls = _sanitize_report(raw, sources, evidence)
     errors = list(state.get("errors") or [])
     if dropped_urls:
@@ -1772,6 +2035,7 @@ def draft_review(state: ResearchState) -> dict[str, Any]:
                 "comparison": comparison,
                 "controversy": controversy,
                 "market": market,
+                "profile_id": str(profile.get("id") or ""),
                 "report_chars": reporting.report_chars(raw),
             },
         }
@@ -2175,6 +2439,7 @@ def finalize(state: ResearchState) -> dict[str, Any]:
     final_output = {
         "research_question": state.get("research_question", ""),
         "status": status,
+        "profile_id": str(state.get("profile_id") or _profile(state).get("id") or "auto"),
         "report": state.get("draft_report", ""),
         "sources": _sources_from_pages(state.get("fetched_pages") or []),
         "evidence": evidence,

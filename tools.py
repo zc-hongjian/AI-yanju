@@ -700,8 +700,15 @@ def _fetch_page_impl(url: Any) -> dict[str, Any]:
     return payload
 
 
-def _summarize_sources_impl(sources: Any, research_question: Any) -> dict[str, Any]:
+def _summarize_sources_impl(
+    sources: Any,
+    research_question: Any,
+    extraction_schema: Any = "default",
+) -> dict[str, Any]:
     question = _require_text(research_question, "research_question", max_len=500)
+    schema = str(extraction_schema or "default").strip().lower()
+    if schema not in {"default", "tech", "market", "invest", "academic"}:
+        schema = "default"
     if not isinstance(sources, list) or not sources:
         raise ToolValidationError("sources 必须是非空数组")
     normalized: list[dict[str, str]] = []
@@ -721,7 +728,11 @@ def _summarize_sources_impl(sources: Any, research_question: Any) -> dict[str, A
                 "content": clean_text(str(raw.get("content") or ""))[:MAX_PAGE_CHARS],
             }
         )
-    result = get_llm().summarize_evidence(question, normalized)
+    result = get_llm().summarize_evidence(
+        question,
+        normalized,
+        **({"extraction_schema": schema} if schema != "default" else {}),
+    )
     evidence = result.get("evidence") or []
     allowed = {item["url"].rstrip("/").lower() for item in normalized}
     verified: list[dict[str, Any]] = []
@@ -1127,6 +1138,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "research_question": {
                         "type": "string",
                         "description": "要回答的研究问题。",
+                    },
+                    "extraction_schema": {
+                        "type": "string",
+                        "enum": ["default", "tech", "market", "invest", "academic"],
+                        "description": "场景抽取模板：决定额外输出的结构化字段（默认 default）。",
                     },
                 },
                 "required": ["sources", "research_question"],

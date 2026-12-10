@@ -88,6 +88,7 @@ try:
     )
     from state import new_state
     import rag
+    import profiles
     import tracing
 except ModuleNotFoundError as exc:  # 依赖没装（最常见：用错了虚拟环境）
     _bootstrap_dependency(exc)
@@ -137,6 +138,8 @@ _SESSIONS: dict[str, str] = {}
 
 class ResearchRequest(BaseModel):
     question: str
+    # 场景 profile：留空 = AGENT_PROFILE / 默认 auto；未知 id 返回 400
+    profile: str = ""
     # 多轮追问：可选，指向上一轮的 thread_id；会把其结论摘要注入本轮规划
     parent_thread_id: str = ""
 
@@ -349,16 +352,32 @@ def _pack(thread_id: str, result: dict[str, Any]) -> dict[str, Any]:
     payload = interrupts[0].value if interrupts else None
     status = "interrupt" if payload is not None else "completed"
     _session_set_status(thread_id, status)
+    final_output = result.get("final_output") or None
     return {
         "thread_id": thread_id,
         "status": status,
         "interrupt": payload,
         "logs": result.get("logs") or [],
-        "final_output": result.get("final_output") or None,
+        "final_output": final_output,
+        "profile_id": str(
+            (final_output or {}).get("profile_id") or result.get("profile_id") or ""
+        ),
     }
 
 
-def _start_run(question: str, parent_thread_id: str = "") -> tuple[str, str, Any, dict[str, Any]]:
+def _resolve_profile(profile_id: str | None) -> dict[str, Any]:
+    """请求里的 profile -> 配置快照；未知 id 转 400（显式指定错就报错，不静默）。"""
+    try:
+        return profiles.get((profile_id or "").strip() or None)
+    except profiles.ProfileNotFound as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _start_run(
+    question: str,
+    parent_thread_id: str = "",
+    profile: dict[str, Any] | None = None,
+) -> tuple[str, str, Any, dict[str, Any]]:
     trace_id = uuid.uuid4().hex[:8]
     thread_id = f"web-{trace_id}"
     parent = (parent_thread_id or "").strip()
@@ -368,6 +387,7 @@ def _start_run(question: str, parent_thread_id: str = "") -> tuple[str, str, Any
         trace_id=trace_id,
         history_context=_history_context(parent),
         parent_thread_id=parent,
+        profile=profile,
     )
     _session_upsert(thread_id, trace_id, question, "running", parent)
     config = {"configurable": {"thread_id": thread_id}}
@@ -551,6 +571,7 @@ def get_session(thread_id: str) -> dict[str, Any]:
         ),
         "created_at": str((row or {}).get("created_at") or ""),
         "updated_at": str((row or {}).get("updated_at") or ""),
+        "profile_id": str(values.get("profile_id") or (final_output or {}).get("profile_id") or ""),
         "recoverable": interrupt_payload is not None,
     }
 
@@ -807,7 +828,26 @@ def reindex_kb() -> dict[str, Any]:
 @app.get("/api/config")
 def get_llm_config() -> dict[str, Any]:
     """返回当前 LLM 配置视图（masked_key，永远不含明文 Key）。"""
-    return _public_llm_config()
+    try:
+        profile_items = profiles.list_profiles()
+    except profiles.ProfileError:
+        profile_items = []
+    return {**_public_llm_config(), "profiles": profile_items}
+
+
+@app.get("/api/profiles")
+def get_profiles() -> dict[str, Any]:
+    """场景 profile 列表：供前端下拉与 CLI 参考。"""
+    try:
+        default = profiles.default_profile_id()
+        items = profiles.list_profiles()
+    except profiles.ProfileError:
+        # 配置损坏时 get() 会回退 auto；列表接口也保持可用，避免设置页整页报错
+        default = "auto"
+        items = [
+            {"id": "auto", "label": "自动（现状行为）", "description": "", "is_default": True}
+        ]
+    return {"profiles": items, "default_profile": default}
 
 
 @app.post("/api/config")
@@ -845,7 +885,8 @@ def start_research(req: ResearchRequest) -> dict[str, Any]:
     question = (req.question or "").strip()
     if not question:
         raise HTTPException(status_code=400, detail="研究问题不能为空")
-    trace_id, thread_id, state, config = _start_run(question, req.parent_thread_id)
+    profile = _resolve_profile(req.profile)
+    trace_id, thread_id, state, config = _start_run(question, req.parent_thread_id, profile)
     try:
         result = GRAPH.invoke(state, config)
     except cancel.ResearchCancelled as exc:
@@ -864,7 +905,8 @@ def start_research_stream(req: ResearchRequest) -> StreamingResponse:
     question = (req.question or "").strip()
     if not question:
         raise HTTPException(status_code=400, detail="研究问题不能为空")
-    trace_id, thread_id, state, config = _start_run(question, req.parent_thread_id)
+    profile = _resolve_profile(req.profile)
+    trace_id, thread_id, state, config = _start_run(question, req.parent_thread_id, profile)
     return StreamingResponse(
         _stream_events(trace_id, thread_id, lambda: GRAPH.invoke(state, config)),
         media_type="application/x-ndjson",

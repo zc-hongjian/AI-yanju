@@ -949,16 +949,31 @@ def repeated_sentence_groups(
     return repeated[:max_groups]
 
 
-def _report_char_limit() -> int:
-    try:
-        return max(200, int(os.getenv("AGENT_REPORT_MAX_CHARS", "1000")))
-    except ValueError:
-        return 1000
+def _report_char_limit(profile: dict[str, Any] | None = None) -> int:
+    """报告字数上限：显式 env（非默认值）> profile.report.max_chars > 1000。
+
+    `.env` 里常见的 `AGENT_REPORT_MAX_CHARS=1000` 等于默认值，忽略它，
+    否则 profile 的 1600 永远不生效；消融/压测显式设 400 等仍优先。
+    """
+    raw = os.getenv("AGENT_REPORT_MAX_CHARS")
+    if raw not in (None, ""):
+        try:
+            value = int(raw)
+            if value != 1000:
+                return max(200, value)
+        except (TypeError, ValueError):
+            pass
+    if isinstance(profile, dict):
+        try:
+            return max(200, min(20000, int((profile.get("report") or {}).get("max_chars") or 1000)))
+        except (TypeError, ValueError):
+            return 1000
+    return 1000
 
 
-def report_char_limit() -> int:
+def report_char_limit(profile: dict[str, Any] | None = None) -> int:
     """报告正文字数上限（不含来源清单），默认 1000。"""
-    return _report_char_limit()
+    return _report_char_limit(profile)
 
 
 def report_chars(text: str) -> int:
@@ -992,6 +1007,30 @@ def _split_sections(text: str) -> list[tuple[str | None, list[str]]]:
 
 def _section_has_table(lines: Sequence[str]) -> bool:
     return has_markdown_table("\n".join(lines))
+
+
+def _section_has_code_block(lines: Sequence[str]) -> bool:
+    return any(line.strip().startswith("```") for line in lines)
+
+
+def _keep_code_and_context(lines: Sequence[str]) -> list[str]:
+    """压缩时保留代码块（含语言标记）+ 代码前的一句说明，丢弃其余解释。"""
+    kept: list[str] = []
+    in_fence = False
+    text_added = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            kept.append(line)
+            continue
+        if in_fence:
+            kept.append(line)
+            continue
+        if stripped and not stripped.startswith("#") and not text_added:
+            kept.append(line)
+            text_added = True
+    return kept
 
 
 def _keep_first_sentences(lines: Sequence[str], count: int) -> list[str]:
@@ -1135,17 +1174,22 @@ def compact_report(
     max_inferences: int = 2,
     max_section_sentences: int = 2,
     strict: bool = False,
+    profile: dict[str, Any] | None = None,
+    keep_code_blocks: bool | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """把超长报告压到字数上限内（确定性后处理，不依赖模型配合）。
 
     策略（按保留优先级）：
     1. 摘要保留前 3 句、关键发现保留前 5 条、分析保留前 2 条推演、其他小节保留前 2 句；
     2. 对比类报告只保留**一个**表格小节，重复的表格小节整体丢弃；
-    3. 全篇同一事实（近似句子）最多保留两次；
-    4. 仍超限时，从尾部删除非必需小节（摘要/关键发现/分析/局限保留）。
+    3. 代码块（场景 profile 要求时）连同前一句说明保留，不被截断；
+    4. 全篇同一事实（近似句子）最多保留两次；
+    5. 仍超限时，从尾部删除非必需小节（摘要/关键发现/分析/局限保留）。
     返回 (压缩后的文本, fixes)；不需要压缩时原样返回、fixes 为空。
     """
-    target = limit or _report_char_limit()
+    target = limit or _report_char_limit(profile)
+    if keep_code_blocks is None:
+        keep_code_blocks = bool(((profile or {}).get("report") or {}).get("keep_code_blocks"))
     text = str(draft or "")
     if report_chars(text) <= target:
         return text, []
@@ -1156,6 +1200,7 @@ def compact_report(
     kept_sections: list[tuple[str | None, list[str]]] = []
     table_seen = False
     table_titles: set[str] = set()
+    code_titles: set[str] = set()
     for title, lines in sections:
         if title is None:
             cleaned = [line for line in lines if line.strip()]
@@ -1182,6 +1227,14 @@ def compact_report(
                 )
             kept_sections.append((title, inferences[:max_inferences]))
             continue
+        if keep_code_blocks and _section_has_code_block(lines):
+            # 代码块优先于普通句子；同节有表格时表格行也保留
+            kept = _keep_code_and_context(lines)
+            if _section_has_table(lines):
+                kept = [line for line in lines if line.strip().startswith("|")] + kept
+            code_titles.add(title)
+            kept_sections.append((title, kept))
+            continue
         if _section_has_table(lines):
             if table_seen:
                 fixes.append({"code": "dropped_duplicate_table_section", "detail": f"删除重复表格小节：{title}"})
@@ -1198,8 +1251,16 @@ def compact_report(
     dropped_sentences = 0
     for title, lines in kept_sections:
         new_lines: list[str] = []
+        in_code = False
         for line in lines:
             stripped = line.strip()
+            if stripped.startswith("```"):
+                in_code = not in_code
+                new_lines.append(line)
+                continue
+            if in_code:
+                new_lines.append(line)
+                continue
             if not stripped or stripped.startswith("#") or stripped.startswith("|"):
                 new_lines.append(line)
                 continue
@@ -1231,7 +1292,10 @@ def compact_report(
         candidates = [
             index
             for index, (title, _lines) in enumerate(deduped)
-            if title is not None and title not in required and title not in table_titles
+            if title is not None
+            and title not in required
+            and title not in table_titles
+            and title not in code_titles
         ]
         if not candidates:
             break
@@ -1249,6 +1313,8 @@ def compact_report(
             max_findings=3,
             max_inferences=1,
             max_section_sentences=1,
+            profile=profile,
+            keep_code_blocks=keep_code_blocks,
         )
         fixes.extend(extra_fixes)
         rendered = further
@@ -1275,10 +1341,12 @@ def validate_draft(
     comparison: bool = False,
     controversy: bool = False,
     market: bool = False,
+    profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """引用与结构的硬校验：返回 issues；passed=False 时应重写或程序修复。
 
     ``question`` 非空时额外校验篇幅 / 重复事实；``comparison=True`` 时要求对比表格。
+    ``profile`` 存在时用它的 ``required_sections`` / ``report.max_chars`` 覆盖默认。
     （单测可以只传 draft/evidence，行为与旧版一致。）
     """
     issues: list[dict[str, Any]] = []
@@ -1288,10 +1356,16 @@ def validate_draft(
     def add(code: str, detail: str, section: str = "") -> None:
         issues.append({"code": code, "detail": detail, "section": section})
 
-    for title in REQUIRED_SECTIONS:
-        if not _section_text(text, title):
+    configured = ((profile or {}).get("report") or {}).get("required_sections") or []
+    required_titles = [str(item) for item in configured] or list(REQUIRED_SECTIONS)
+    for title in (SUMMARY_TITLE, FINDINGS_TITLE, LIMITS_TITLE):
+        if title in required_titles and not _section_text(text, title):
             add("missing_section", f"缺少小节：{title}", title)
-    if evidence and not _section_text(text, ANALYSIS_TITLE):
+    if (
+        evidence
+        and (not configured or ANALYSIS_TITLE in required_titles)
+        and not _section_text(text, ANALYSIS_TITLE)
+    ):
         add("missing_section", f"缺少小节：{ANALYSIS_TITLE}", ANALYSIS_TITLE)
     if evidence and not _citations(text):
         add("no_citations", "整篇报告没有任何引用角标——引用被写丢或被剪掉了")
@@ -1373,7 +1447,7 @@ def validate_draft(
             if not ("口径" in header or "范围" in header):
                 add("market_table_missing_scope", "市场数据表缺少「口径/范围」列，容易把细分市场当整体")
     if question:
-        limit = _report_char_limit()
+        limit = _report_char_limit(profile)
         chars = report_chars(text)
         if chars > limit:
             add("report_too_long", f"正文约 {chars} 字，超过 {limit} 字上限，需要压缩")

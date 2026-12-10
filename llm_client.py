@@ -470,6 +470,7 @@ class LLMClient:
         *,
         tools: list[dict[str, Any]] | None = None,
         context: str = "",
+        profile: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """技术搜索专家规划：先拆解 3~5 个子问题，再产出 2~3 个搜索词。
 
@@ -489,8 +490,8 @@ class LLMClient:
             resp = self._sdk().chat.completions.create(
                 model=self.model,
                 messages=[
-                    {"role": "system", "content": prompts.PLAN_SYSTEM},
-                    {"role": "user", "content": prompts.plan_user(question, context)},
+                    {"role": "system", "content": prompts.plan_system(profile)},
+                    {"role": "user", "content": prompts.plan_user(question, context, profile)},
                 ],
                 tools=tools or None,
                 tool_choice="auto" if tools else "none",
@@ -506,7 +507,7 @@ class LLMClient:
             errors.append(f"Function Calling 规划失败：{exc}")
         if not queries:
             try:
-                queries = self._json_plan(question, context)
+                queries = self._json_plan(question, context, profile)
                 if not queries:
                     errors.append("JSON 规划没有返回搜索词")
             except Exception as exc:  # noqa: BLE001
@@ -542,7 +543,12 @@ class LLMClient:
             queries.append({"query": query, "max_results": _clamp_int(args.get("max_results"), 5, 1, 10)})
         return queries
 
-    def _json_plan(self, question: str, context: str = "") -> list[dict[str, Any]]:
+    def _json_plan(
+        self,
+        question: str,
+        context: str = "",
+        profile: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         """纯 JSON 输出模式的备用路径（兼容不支持 tools 的 OpenAI 网关）。"""
         text = self._chat(
             prompts.PLAN_JSON_SYSTEM,
@@ -597,6 +603,8 @@ class LLMClient:
         sources: Iterable[dict[str, Any]],
         *,
         llm_failed: bool = False,
+        extraction_schema: str = "default",
+        profile: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         usable = [s for s in sources if str(s.get("content") or "").strip()]
         if not usable:
@@ -609,8 +617,8 @@ class LLMClient:
             }
         try:
             data = self.chat_json(
-                prompts.SUMMARIZE_SYSTEM,
-                prompts.summarize_user(question, usable),
+                prompts.summarize_system(extraction_schema, profile),
+                prompts.summarize_user(question, usable, profile),
                 # 证据提取是长输出（实测 ~750 token / 27~33s），用长超时分档；
                 # AGENT_SUMMARIZE_TIMEOUT 与工具层预算是同一个值，避免“预算 25s、实际 121s”的假配置。
                 timeout=_env_positive_float("AGENT_SUMMARIZE_TIMEOUT", self.long_timeout),
@@ -650,6 +658,7 @@ class LLMClient:
         *,
         uncovered: list[str] | None = None,
         max_sections: int = 4,
+        profile: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """让模型设计报告大纲；offline 模式或失败返回 None（由规则大纲兜底）。"""
         evidence = list(evidence)
@@ -661,8 +670,8 @@ class LLMClient:
         for attempt in range(2):
             try:
                 data = self.chat_json(
-                    prompts.OUTLINE_SYSTEM,
-                    prompts.outline_user(question, sub_questions, evidence, uncovered or ()),
+                    prompts.outline_system(profile),
+                    prompts.outline_user(question, sub_questions, evidence, uncovered or (), profile),
                     timeout=self.long_timeout,
                 )
             except LLMError as exc:
@@ -688,6 +697,7 @@ class LLMClient:
         *,
         feedback: str = "",
         outline: dict[str, Any] | None = None,
+        profile: dict[str, Any] | None = None,
     ) -> tuple[str, str]:
         """返回 (markdown, mode)。LLM 失败时降级为模板，不抛异常。
 
@@ -706,8 +716,8 @@ class LLMClient:
         if not sections:
             try:
                 text = self._chat(
-                    prompts.DRAFT_SYSTEM,
-                    prompts.draft_user(question, evidence, sources, feedback),
+                    prompts.draft_system(profile),
+                    prompts.draft_user(question, evidence, sources, feedback, profile),
                     temperature=0.3,
                     max_tokens=2600,
                     timeout=self.long_timeout,
@@ -717,7 +727,7 @@ class LLMClient:
             return text, "openai"
         try:
             text = self._draft_by_sections(
-                question, evidence, sections, uncovered=uncovered, feedback=feedback
+                question, evidence, sections, uncovered=uncovered, feedback=feedback, profile=profile
             )
         except LLMError as exc:
             print(f"[研究助手] 分节写作失败，降级模板草稿：{exc}", flush=True)
@@ -732,6 +742,7 @@ class LLMClient:
         *,
         uncovered: list[str],
         feedback: str,
+        profile: dict[str, Any] | None = None,
     ) -> str:
         """按大纲逐节生成正文。
 
@@ -773,12 +784,14 @@ class LLMClient:
         workers = _draft_concurrency()
         if workers <= 1 or len(jobs) <= 1:
             for job in jobs:
-                index, text = self._run_section_job(question, evidence, uncovered, feedback, job)
+                index, text = self._run_section_job(question, evidence, uncovered, feedback, job, profile)
                 parts[index] = text
         else:
             with ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
                 futures = [
-                    pool.submit(self._run_section_job, question, evidence, uncovered, feedback, job)
+                    pool.submit(
+                        self._run_section_job, question, evidence, uncovered, feedback, job, profile
+                    )
                     for job in jobs
                 ]
                 for future in futures:
@@ -799,6 +812,7 @@ class LLMClient:
         uncovered: list[str],
         feedback: str,
         job: tuple[int, str, dict[str, Any]],
+        profile: dict[str, Any] | None = None,
     ) -> tuple[int, str]:
         """执行一个写作任务；返回值可在线程池中乱序完成，由调用方按大纲重排。"""
         index, kind, payload = job
@@ -827,9 +841,14 @@ class LLMClient:
         section = payload["section"]
         title = str(section.get("title") or "").strip()
         body = self._chat(
-            prompts.DRAFT_SECTION_SYSTEM,
+            prompts.draft_section_system(profile),
             prompts.draft_section_user(
-                question, section, evidence, previous_titles=payload["previous"], feedback=feedback
+                question,
+                section,
+                evidence,
+                previous_titles=payload["previous"],
+                feedback=feedback,
+                profile=profile,
             ),
             temperature=0.3,
             max_tokens=900,
@@ -842,13 +861,15 @@ class LLMClient:
         question: str,
         draft: str,
         issues: list[dict[str, Any]],
+        *,
+        profile: dict[str, Any] | None = None,
     ) -> str | None:
         """按问题清单做一次最小改动重写；offline / 失败返回 None。"""
         if self.mode != "openai" or not issues:
             return None
         try:
             return self._chat(
-                prompts.REWRITE_SYSTEM,
+                prompts.rewrite_system(profile),
                 prompts.rewrite_user(question, draft, issues),
                 temperature=0.2,
                 max_tokens=3000,

@@ -88,6 +88,9 @@ class ResearchState(TypedDict, total=False):
     # ---- 运行期辅助字段 ----
     trace_id: str
     started_at: str
+    # 场景 Profile：id 用于日志/结果追溯，profile 是配置快照（JSON-safe，写入 checkpoint）
+    profile_id: str
+    profile: dict[str, Any]
     # 多轮追问：上一轮结论摘要（由 web 层从父会话读取后注入，长度受控）
     history_context: str
     parent_thread_id: str
@@ -130,10 +133,16 @@ def new_state(
     log_dir: str | os.PathLike[str] | None = None,
     history_context: str = "",
     parent_thread_id: str = "",
+    profile: dict[str, Any] | None = None,
 ) -> ResearchState:
-    """构造一次运行的初始状态。trace_id 用于把日志串成一条链路。"""
+    """构造一次运行的初始状态。trace_id 用于把日志串成一条链路。
+
+    ``profile`` 为空时节点会回退到 ``profiles.get()``（默认 auto），
+    以兼容旧 checkpoint 与直接调用 ``new_state`` 的测试。
+    """
     trace_id = trace_id or uuid.uuid4().hex[:8]
     log_root = Path(log_dir or os.getenv("AGENT_LOG_DIR", "logs"))
+    profile_snapshot = dict(profile or {})
     return ResearchState(
         research_question=research_question.strip(),
         plan={},
@@ -151,6 +160,8 @@ def new_state(
         final_output={},
         trace_id=trace_id,
         started_at=now_iso(),
+        profile_id=str(profile_snapshot.get("id") or ""),
+        profile=profile_snapshot,
         history_context=(history_context or "").strip()[:1200],
         parent_thread_id=(parent_thread_id or "").strip(),
         llm_mode="",
