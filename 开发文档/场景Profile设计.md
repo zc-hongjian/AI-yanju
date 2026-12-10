@@ -2,7 +2,7 @@
 
 - 版本：v1.1（已实现）
 - 日期：2026-12-10
-- 状态：P0 共同底座 + `tech` profile 已落地；`pytest -q` → **340 passed**（新增 31 例）；本文件保留设计依据，实现如有差异以代码为准
+- 状态：P0 共同底座 + `tech` profile 已落地；`pytest -q` → **349 passed**（新增 40 例）；本文件保留设计依据，实现如有差异以代码为准
 - 关联：[质量与可靠性设计.md](质量与可靠性设计.md)、[接口文档.md](接口文档.md)、[测试与验收.md](测试与验收.md)
 
 ## 1. 背景与目标
@@ -14,7 +14,7 @@
 **目标**
 
 1. 场景可插拔：新增场景 = 加一段 JSON + 一个评测集，不改编排拓扑。
-2. 零配置兼容：不传 profile、不设 `AGENT_PROFILE` 时，行为与当前版本完全一致（原 309 个测试一个不改，现共 340 个全绿）。
+2. 零配置兼容：不传 profile、不设 `AGENT_PROFILE`、不开自动路由时，行为与当前版本完全一致（原 309 个测试一个不改，现共 349 个全绿）。
 3. 可按请求选择：`/api/research` 可带 `profile` 字段；CLI 支持 `--profile`。
 4. 参数可调：页数、轮次、报告字数、必需小节、官方源白名单等只改配置，不改代码。
 
@@ -39,8 +39,9 @@
 |---|---|---|
 | 配置格式 | **JSON**（`config/profiles.json`） | 无新依赖；便于 `/api/config` 读写；Python 3.11+ 都有 |
 | 默认 profile | `auto` | 行为与现状逐字节一致，回归风险最低 |
-| 解析优先级 | 请求 profile > `AGENT_PROFILE` > `default_profile` | 运维可全局切，前端可按次选 |
+| 解析优先级 | 请求 profile > `AGENT_PROFILE` > `AGENT_PROFILE_AUTO_ROUTE=1` 时的 `match` 自动路由 > `default_profile` | 请求与运维显式选择永远优先；自动路由只作为兜底 |
 | 数值优先级 | **显式 env（与内建默认不同）> profile > 内建默认** | 现有测试大量 monkeypatch env（如 `AGENT_REPORT_MAX_CHARS=400`），env 必须能压过 profile；`.env` 里等于默认值的配置（如 `AGENT_MAX_PAGES=3`）忽略，避免 profile 永远不生效 |
+| 自动路由 | 默认关闭；开启后按 `profiles.<id>.match` 正则匹配，命中第一个非 auto 场景 | 不让现有 40 题技术题行为在默认配置下改变 |
 | 扩展方式 | `extends` 深合并 | 5 个 profile 有 80% 相同字段，避免复制粘贴 |
 | 状态传递 | profile 快照写进 LangGraph state | 中断恢复（checkpoint）后仍知道用哪个 profile |
 | 自动路由 | 本期关闭 | 改路由会改现有 40 题的技术题行为，先不动 |
@@ -259,7 +260,7 @@ def reset_cache() -> None                         # 测试用
 | P0-8 | `quality.py` | 不改签名；`compute_coverage(..., threshold=...)` 与 `check_coverage` 的 `min_rate` 都由 graph 传 profile 值 | 覆盖率行为可配 | 低 |
 | P0-9 | `web.py` | `ResearchRequest.profile: str = ""`；`GET /api/profiles`；`profile` 非法→400；session 详情带 `profile_id`；`GET /api/config` 返回 profiles | 接口文档同步 | 低 |
 | P0-10 | `main.py` | `--profile` 参数 | CLI 可指定 | 低 |
-| P0-11 | `tests/test_profiles.py`（新增） | 17 个用例 | 与 309 个旧测试一起全绿（共 340） | 低 |
+| P0-11 | `tests/test_profiles.py`（新增） | 21 个用例 | 与 309 个旧测试一起全绿（共 349） | 低 |
 | P0-12 | 文档 | 本文 + `接口文档.md` + `测试与验收.md` 的数量/接口更新 | 文档一致 | 低 |
 
 ### 5.1 `graph.py` 逐点改造
@@ -357,16 +358,17 @@ profile 定义见 4.3。除配置外，还需要以下代码/资产改动：
 1. **格式**：JSON（`config/profiles.json`），无新依赖；
 2. **优先级**：显式 env（与内建默认不同）> profile > 内建默认；`.env` 中等于默认值的项被忽略；
 3. **tech 报告上限**：1600 字（先用评测集看效果，再调配置，不改代码）；
-4. **UI**：本期只做 API/CLI（`profile` 请求字段 + `--profile` + `GET /api/profiles`），未改 `index.html`；
-5. **auto 路由**：未启用；`auto` 的提示词与旧版逐字一致（有单测锁定）；
+4. **UI**：已加问句下方「研究场景」下拉（`index.html`，`GET /api/profiles` 填充、`localStorage` 记忆、随请求提交 `profile`）；
+5. **auto 路由**：已实现，默认关闭；`AGENT_PROFILE_AUTO_ROUTE=1` 时按 `match` 正则匹配场景（显式选择仍优先）；
 6. **技术选型评测集**：已建 `evaluation/datasets/tech_selection.jsonl`（20 题：API 用法 / 对比 / 版本差异 / 迁移各 5 题）。
 
 实现清单（与设计略有调整，以代码为准）：
 
 | 文件 | 状态 |
 | --- | --- |
-| `profiles.py`（新增） | 加载/校验/`extends` 合并/缓存/`get`/`list_profiles`/`ProfileNotFound` |
+| `profiles.py`（新增） | 加载/校验/`extends` 合并/缓存/`get`/`list_profiles`/`ProfileNotFound`；`AGENT_PROFILE_AUTO_ROUTE` 自动路由 |
 | `config/profiles.json`（新增） | `auto` + `tech` |
+| `index.html` | 问句下方「研究场景」下拉（`#profile-select` / `#profile-desc`）、`loadProfiles`、`localStorage` 记忆、报告详情显示场景 |
 | `state.py` | `profile_id` / `profile` 快照；`new_state(..., profile=)` |
 | `graph.py` | 检索页数/轮次/阈值/证据卡片/报告上限/官方源白名单/场景查询全部走 profile；`final_output.profile_id`；重写后补市场表 |
 | `prompts.py` | `plan_system` / `summarize_system` / `outline_system` / `draft_system` / `draft_section_system` / `rewrite_system`；auto 返回原常量 |
@@ -376,7 +378,7 @@ profile 定义见 4.3。除配置外，还需要以下代码/资产改动：
 | `web.py` | `ResearchRequest.profile`、`GET /api/profiles`、会话 `profile_id`、未知 profile 400 |
 | `main.py` | `--profile` |
 | `evaluation/run_eval.py` | `--profile` / `--dataset`；指标加 `official_source_rate` / `table_rate` / `code_block_rate` |
-| `tests/test_profiles.py` / `tests/test_profile_tech.py` | 17 + 14 例，全绿（总计 340） |
+| `tests/test_profiles.py` / `tests/test_profile_tech.py` / `tests/test_profile_ui.py` | 21 + 15 + 4 例，全绿（总计 349） |
 
-验收结果：`pytest -q` → **340 passed**；mock 跑 tech 评测集 3 题通过（profile_id/官方源/表格字段均已入库）；
+验收结果：`pytest -q` → **349 passed**；mock 跑 tech 评测集 3 题通过（profile_id/官方源/表格字段均已入库）；
 真实联网 smoke（T06）留档在 `evaluation/results/tech_real_smoke.*`（结果随网络/模型波动，不作为固定基线）。

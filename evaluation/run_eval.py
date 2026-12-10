@@ -466,7 +466,7 @@ def main() -> int:
     if args.no_sub_questions:
         os.environ["AGENT_PLAN_SUB_QUESTIONS"] = "0"
     try:
-        profile = profiles.get(args.profile or None)
+        profiles.get(args.profile or None)
     except profiles.ProfileNotFound as exc:
         print(f"[失败] {exc}", file=sys.stderr)
         return 2
@@ -481,6 +481,7 @@ def main() -> int:
     for index, entry in enumerate(dataset, start=1):
         trace_id = f"{args.tag}-{entry['id']}-{uuid.uuid4().hex[:4]}"
         saved: dict[str, Any] = {}
+        entry_profile: dict[str, Any] = {}
         if args.mode == "mock":
             fake_search, fake_fetch = mock_web.install(entry)
             saved["search_web"] = tools.TOOL_IMPL_REGISTRY.get("search_web")
@@ -490,10 +491,13 @@ def main() -> int:
         try:
             tools.reset_provider_breakers()
             llm_client.reset_llm()
-            result, elapsed_ms = run_graph(
-                str(entry["question"]), trace_id=trace_id, profile=profile
+            entry_profile = profiles.get(
+                args.profile or None, question=str(entry.get("question") or "")
             )
-            record = analyze(entry, result, elapsed_ms, profile)
+            result, elapsed_ms = run_graph(
+                str(entry["question"]), trace_id=trace_id, profile=entry_profile
+            )
+            record = analyze(entry, result, elapsed_ms, entry_profile)
             record["interrupt_rounds"] = int(
                 sum(1 for log in (result.get("logs") or []) if log.get("tool_name") == "interrupt")
             )
@@ -503,7 +507,7 @@ def main() -> int:
                 "category": entry.get("category"),
                 "question": entry.get("question"),
                 "status": "exception",
-                "profile_id": (profile or {}).get("id") or "",
+                "profile_id": (entry_profile or {}).get("id") or "",
                 "success": False,
                 "fail_reason": f"{type(exc).__name__}: {exc}",
                 "report_chars": 0,

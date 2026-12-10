@@ -63,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     import profiles  # 延迟导入：--help / 无 profile 时不依赖配置文件
 
     try:
-        profile = profiles.get(args.profile or None)
+        profile = profiles.get(args.profile or None, question=question)
     except profiles.ProfileNotFound as exc:
         print(f"[失败] {exc}", file=sys.stderr)
         return 2

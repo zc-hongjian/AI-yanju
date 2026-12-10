@@ -169,6 +169,18 @@ def test_api_profiles_endpoint_lists_profiles():
     assert data["default_profile"] == "auto"
 
 
+def test_web_resolve_profile_uses_auto_route(monkeypatch):
+    monkeypatch.delenv("AGENT_PROFILE", raising=False)
+    monkeypatch.setenv("AGENT_PROFILE_AUTO_ROUTE", "1")
+    import web
+
+    routed = web._resolve_profile("", "Chroma 和 Milvus 怎么选型？")
+    plain = web._resolve_profile("", "2025 年 AI Agent 落地挑战是什么？")
+
+    assert routed["id"] == "tech"
+    assert plain["id"] == "auto"
+
+
 def test_api_research_rejects_unknown_profile():
     from fastapi.testclient import TestClient
 

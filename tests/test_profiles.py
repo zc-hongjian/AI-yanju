@@ -206,6 +206,38 @@ def test_non_strict_mode_falls_back_instead_of_raising(tmp_path, monkeypatch):
     assert list(data["profiles"]) == ["auto"]
 
 
+def test_auto_route_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("AGENT_PROFILE", raising=False)
+    monkeypatch.delenv("AGENT_PROFILE_AUTO_ROUTE", raising=False)
+
+    assert profiles.get(question="Chroma 和 Milvus 怎么选型？")["id"] == "auto"
+
+
+def test_auto_route_matches_tech_when_enabled(monkeypatch):
+    monkeypatch.delenv("AGENT_PROFILE", raising=False)
+    monkeypatch.setenv("AGENT_PROFILE_AUTO_ROUTE", "1")
+
+    profile = profiles.get(question="Chroma 和 Milvus 怎么选型？")
+
+    assert profile["id"] == "tech"
+    assert profiles.get(question="2025 年 AI Agent 落地挑战是什么？")["id"] == "auto"
+
+
+def test_auto_route_does_not_override_explicit_choice(monkeypatch):
+    monkeypatch.delenv("AGENT_PROFILE", raising=False)
+    monkeypatch.setenv("AGENT_PROFILE_AUTO_ROUTE", "1")
+
+    assert profiles.get("auto", question="Chroma 和 Milvus 怎么选型？")["id"] == "auto"
+    assert profiles.get(question="Chroma 和 Milvus 怎么选型？")["id"] == "tech"
+
+
+def test_explicit_env_profile_wins_over_auto_route(monkeypatch):
+    monkeypatch.setenv("AGENT_PROFILE", "auto")
+    monkeypatch.setenv("AGENT_PROFILE_AUTO_ROUTE", "1")
+
+    assert profiles.get(question="Chroma 和 Milvus 怎么选型？")["id"] == "auto"
+
+
 def test_list_profiles_marks_default(monkeypatch):
     monkeypatch.delenv("AGENT_PROFILE", raising=False)
 

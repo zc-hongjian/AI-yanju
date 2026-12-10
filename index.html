@@ -346,6 +346,13 @@
   .ask-card::before { content: none; }
   .ask-card .start-btn { flex: none; min-height: 44px; padding: 0 22px; font-size: 14px; }
   .ask-row { display: flex; gap: 12px; align-items: stretch; }
+  .ask-options { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .ask-options > label { flex: none; font-size: 12.5px; color: var(--muted); font-weight: 600; }
+  .ask-options select {
+    width: auto; min-width: 168px; height: 34px; padding: 4px 10px; font-size: 12.5px;
+    border-radius: 999px; background: var(--card-2); border-color: var(--line); cursor: pointer;
+  }
+  .ask-options .profile-desc { font-size: 12px; color: var(--faint); min-width: 0; }
   .ask-field { position: relative; flex: 1; min-width: 0; }
   .ask-field .ask-icon, .history-search .ask-icon {
     position: absolute; left: 13px; top: 15px; width: 18px; height: 18px;
@@ -1190,6 +1197,13 @@
         <textarea id="question" rows="2" aria-label="研究问题" placeholder="例如：LangGraph 如何实现人工中断？"></textarea>
       </div>
       <button id="start-btn" class="btn primary start-btn">开始研究</button>
+    </div>
+    <div class="ask-options">
+      <label for="profile-select">研究场景</label>
+      <select id="profile-select" aria-label="研究场景">
+        <option value="">默认（自动）</option>
+      </select>
+      <span class="profile-desc" id="profile-desc" aria-live="polite"></span>
     </div>
     <p class="follow-hint" id="follow-hint" hidden>
       <span aria-hidden="true">↳</span>
@@ -2639,6 +2653,62 @@
     demoNotionSaved = false;
   }
 
+  // ---------- 场景选择：profile 下拉（数据来自 /api/profiles；默认 auto） ----------
+  const PROFILE_KEY = "agent-research-profile";
+
+  function profileLabel(profileId) {
+    if (!profileId) return "";
+    const select = $("profile-select");
+    if (select) {
+      const option = Array.from(select.options).find((item) => item.value === profileId);
+      if (option && option.textContent) return option.textContent;
+    }
+    return profileId === "auto" ? "通用（auto）" : profileId;
+  }
+
+  function updateProfileDesc() {
+    const select = $("profile-select");
+    const desc = $("profile-desc");
+    if (!select || !desc) return;
+    const option = select.options[select.selectedIndex];
+    if (!option || !option.value) {
+      desc.textContent = "按问题自动匹配场景（需后端开启自动路由）";
+      return;
+    }
+    desc.textContent = option.title || "本次研究使用该场景参数";
+  }
+
+  async function loadProfiles() {
+    const select = $("profile-select");
+    if (!select) return;
+    if (demoMode) { updateProfileDesc(); return; }
+    try {
+      const data = await fetchJson("/api/profiles");
+      const current = select.value;
+      select.innerHTML = '<option value="">默认（自动）</option>';
+      (data.profiles || []).forEach((item) => {
+        if (!item || item.id === "auto") return;
+        const option = document.createElement("option");
+        option.value = item.id;
+        option.textContent = item.label || item.id;
+        option.title = item.description || "";
+        select.appendChild(option);
+      });
+      let saved = "";
+      try { saved = localStorage.getItem(PROFILE_KEY) || ""; } catch (err) { saved = ""; }
+      const values = Array.from(select.options).map((option) => option.value);
+      select.value = values.includes(saved) ? saved : (values.includes(current) ? current : "");
+    } catch (err) {
+      // 后端未启动/旧版本没有 /api/profiles：保留“默认（自动）”一项即可
+    }
+    updateProfileDesc();
+  }
+
+  function currentProfile() {
+    const select = $("profile-select");
+    return select ? select.value : "";
+  }
+
   async function startResearch() {
     if (busy) return;
     clearError();
@@ -2659,6 +2729,8 @@
     try {
       const body = { question };
       if (parentThread) body.parent_thread_id = parentThread;
+      const profile = currentProfile();
+      if (profile) body.profile = profile;
       const data = await apiStream("/api/research/stream", body, runAbort.signal);
       if (data && data.__cancelled) { handleCancelled(); return; }
       render(data);
@@ -2719,6 +2791,9 @@
     setModePill({});
     $("demo-banner").hidden = false;
     $("history-btn").hidden = true;  // 静态演示没有后端，历史会话不可用
+    const select = $("profile-select");
+    if (select) { select.value = ""; select.disabled = true; }
+    updateProfileDesc();
   }
 
   function demoLog(node, status) {
@@ -3480,6 +3555,10 @@
 
   // ---------- 事件绑定 ----------
   $("start-btn").addEventListener("click", startResearch);
+  $("profile-select").addEventListener("change", () => {
+    try { localStorage.setItem(PROFILE_KEY, currentProfile()); } catch (err) { /* 隐私模式忽略 */ }
+    updateProfileDesc();
+  });
   $("cancel-btn").addEventListener("click", requestCancel);
   $("follow-up").addEventListener("click", startFollowUp);
   $("follow-clear").addEventListener("click", () => {
@@ -3777,6 +3856,7 @@
     const rows = [];
     const push = (k, v) => rows.push("<div><dt>" + escapeHtml(k) + "</dt><dd>" + escapeHtml(String(v)) + "</dd></div>");
     push("模型", final.model || "-");
+    if (final.profile_id) push("研究场景", profileLabel(final.profile_id));
     push("trace_id", final.trace_id || "-");
     push("检索轮次", final.retrieval_rounds || 1);
     push("token", (final.token_usage || {}).total_tokens || 0);
@@ -4016,7 +4096,7 @@
     })
     .then((data) => {
       setModePill(data);
-      loadConfig()
+      Promise.all([loadConfig(), loadProfiles()])
         .then(() => {
           if (openSettingsOnLoad) openSettings();
           if (openHistoryOnLoad) openHistory();

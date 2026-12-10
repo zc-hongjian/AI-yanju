@@ -365,10 +365,13 @@ def _pack(thread_id: str, result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _resolve_profile(profile_id: str | None) -> dict[str, Any]:
-    """请求里的 profile -> 配置快照；未知 id 转 400（显式指定错就报错，不静默）。"""
+def _resolve_profile(profile_id: str | None, question: str = "") -> dict[str, Any]:
+    """请求里的 profile -> 配置快照；未知 id 转 400（显式指定错就报错，不静默）。
+
+    ``question`` 用于 AGENT_PROFILE_AUTO_ROUTE=1 时的场景自动匹配。
+    """
     try:
-        return profiles.get((profile_id or "").strip() or None)
+        return profiles.get((profile_id or "").strip() or None, question=question)
     except profiles.ProfileNotFound as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -885,7 +888,7 @@ def start_research(req: ResearchRequest) -> dict[str, Any]:
     question = (req.question or "").strip()
     if not question:
         raise HTTPException(status_code=400, detail="研究问题不能为空")
-    profile = _resolve_profile(req.profile)
+    profile = _resolve_profile(req.profile, question)
     trace_id, thread_id, state, config = _start_run(question, req.parent_thread_id, profile)
     try:
         result = GRAPH.invoke(state, config)
@@ -905,7 +908,7 @@ def start_research_stream(req: ResearchRequest) -> StreamingResponse:
     question = (req.question or "").strip()
     if not question:
         raise HTTPException(status_code=400, detail="研究问题不能为空")
-    profile = _resolve_profile(req.profile)
+    profile = _resolve_profile(req.profile, question)
     trace_id, thread_id, state, config = _start_run(question, req.parent_thread_id, profile)
     return StreamingResponse(
         _stream_events(trace_id, thread_id, lambda: GRAPH.invoke(state, config)),

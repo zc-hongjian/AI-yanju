@@ -5,7 +5,7 @@
 >
 > 14 节点 LangGraph 图 · 3 次 human-in-the-loop · 引用可回溯 · 断点恢复 · 可观测 Trace/成本 · 本地知识库 RAG
 
-**当前状态**：340 个测试全绿 · 9 项功能验收 9/9 · 知识库验收 6/6 · 真实联网 40 题评测已完成
+**当前状态**：349 个测试全绿 · 9 项功能验收 9/9 · 知识库验收 6/6 · 真实联网 40 题评测已完成
 
 ---
 
@@ -234,6 +234,11 @@ export AGENT_PROFILE=tech     # bash
 ```
 
 - 配置校验失败时启动告警并回退 `auto`，不会让服务起不来；未知 profile 的请求返回 `400`；
+- 网页版：问句下方新增「研究场景」下拉（默认“自动”），选项来自 `GET /api/profiles`，
+  刷新后记住选择；报告详情页会显示本次使用的 `profile_id`；
+- 自动路由：设置 `AGENT_PROFILE_AUTO_ROUTE=1` 后，未显式指定场景的问题会按 `match` 正则自动匹配
+  （如含 LangChain/Chroma/选型 等技术词 → `tech`），命中不了仍走 `auto`；显式请求或 `AGENT_PROFILE`
+  仍然优先（不会覆盖用户选择）；
 - 数值优先级：显式环境变量（与内建默认不同）> profile > 内建默认。例如临时压测可设
   `AGENT_REPORT_MAX_CHARS=400`，会覆盖 tech 的 1600；
 - 场景二评测集：`evaluation/datasets/tech_selection.jsonl`（20 题，官方域名/版本字段），
@@ -420,7 +425,7 @@ mock 流水线基线：成功率 100%、覆盖率 90%、支持率 100%、延迟 
 ## 测试与验收
 
 ```bash
-pytest -q                              # 340 passed
+pytest -q                              # 349 passed
 python evaluation/acceptance_check.py  # 9/9（生成 FUNCTIONAL_ACCEPTANCE.md）
 python evaluation/kb_check.py          # 6/6（只给 knowledge/、不联网）
 ```
@@ -434,7 +439,7 @@ python evaluation/kb_check.py          # 6/6（只给 knowledge/、不联网）
 | [原型图/](原型图/) | 22 张页面原型/界面截图（含索引） |
 | [开发文档/](开发文档/) | 接口文档、前端契约、视觉重做需求、数据库设计、质量与可靠性设计、测试与验收、评测方法、优化记录、验收/评测报告 |
 | [frontend/](frontend/) · [backend/](backend/) | 前端/后端代码索引（代码仍在根目录） |
-| [tests/](tests/) | 49 个测试文件 / 340 用例 |
+| [tests/](tests/) | 50 个测试文件 / 349 用例 |
 | [PROJECT_SUMMARY.md](PROJECT_SUMMARY.md) | 项目快照（架构、能力矩阵、限制） |
 | [docs/](docs/) | 已迁移，仅指向 原型图/ |
 

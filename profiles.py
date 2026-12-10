@@ -410,10 +410,38 @@ def _snapshot(profile: dict[str, Any]) -> dict[str, Any]:
     return copy.deepcopy(profile)
 
 
+def _auto_route_enabled() -> bool:
+    """AGENT_PROFILE_AUTO_ROUTE=1 时，未显式指定 profile 的问题按 match 正则路由。"""
+    return (os.getenv("AGENT_PROFILE_AUTO_ROUTE", "0") or "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _route_by_question(question: str, profiles_map: dict[str, dict[str, Any]]) -> str:
+    """按各 profile 的 match 正则匹配问题；按配置顺序返回第一个命中的非 auto 场景。"""
+    text = str(question or "")
+    if not text:
+        return ""
+    for pid, profile in profiles_map.items():
+        if pid == "auto":
+            continue
+        for pattern in profile.get("match") or []:
+            try:
+                if re.search(str(pattern), text, re.I):
+                    return pid
+            except re.error:
+                continue
+    return ""
+
+
 def get(profile_id: str | None = None, *, question: str = "") -> dict[str, Any]:
     """解析并返回 profile 快照。
 
     - ``profile_id`` 为空：AGENT_PROFILE > default_profile；
+    - 上述都没有且 `AGENT_PROFILE_AUTO_ROUTE=1`：按问题匹配 profile.match 自动路由；
     - 显式 id 不存在：抛 ProfileNotFound（web 层转 400）；
     - 配置文件坏了：打印一次告警并退回内建 auto（服务不中断）。
     """
@@ -426,15 +454,24 @@ def get(profile_id: str | None = None, *, question: str = "") -> dict[str, Any]:
         fallback["id"] = "auto"
         return fallback
     pid = explicit
+    requested = explicit
+    env_profile = (os.getenv("AGENT_PROFILE") or "").strip()
+    if not pid and env_profile:
+        pid = env_profile
+        requested = ""  # 环境变量写错时回退默认，而不是让每次请求都 400
+    if not pid and _auto_route_enabled() and question:
+        routed = _route_by_question(question, data["profiles"])
+        if routed:
+            pid = routed
     if not pid:
-        pid = (os.getenv("AGENT_PROFILE") or "").strip() or str(data["default_profile"])
-    profiles = data["profiles"]
-    if pid not in profiles:
-        if explicit:
+        pid = str(data["default_profile"])
+    profiles_map = data["profiles"]
+    if pid not in profiles_map:
+        if requested:
             raise ProfileNotFound(pid)
         _warn_once(f"AGENT_PROFILE={pid} 不存在，已回退到 {data['default_profile']}")
         pid = str(data["default_profile"])
-    return _snapshot(profiles[pid])
+    return _snapshot(profiles_map[pid])
 
 
 def get_or_raise(profile_id: str) -> dict[str, Any]:
