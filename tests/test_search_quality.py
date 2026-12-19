@@ -25,6 +25,16 @@ def test_docs_site_provider_matches_official_index(monkeypatch):
     assert "官方文档索引命中" in hits[0]["snippet"]
 
 
+def test_docs_provider_allows_multi_entity_partial_match():
+    query = "如何把 Flask 项目迁移到 FastAPI？"
+    hits = [
+        {"title": "FastAPI lifespan", "snippet": "FastAPI events", "url": "https://fastapi.tiangolo.com/advanced/lifespan/"}
+    ]
+
+    # 文档索引只覆盖 FastAPI 站：不能因为没命中 Flask 就把 FastAPI 官方页丢掉
+    assert tools._search_hits_relevant(query, hits, "docs") is True
+
+
 def test_provider_order_prefers_docs_for_known_frameworks(monkeypatch):
     monkeypatch.setenv("AGENT_SEARCH_PROVIDERS", "bing,so360,duckduckgo,wikipedia")
 

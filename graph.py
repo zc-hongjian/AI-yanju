@@ -2018,7 +2018,9 @@ def draft_review(state: ResearchState) -> dict[str, Any]:
         pre_fixes.extend(comparison_fixes)
     # 技术类：证据原文里有围栏代码/配置时，报告缺代码块则补入（不编造代码）
     if _profile_instructions(state)["keep_code_blocks"]:
-        raw, code_fixes = reporting.ensure_tech_code_block(raw, evidence)
+        raw, code_fixes = reporting.ensure_tech_code_block(
+            raw, evidence, pages=state.get("fetched_pages") or []
+        )
         pre_fixes.extend(code_fixes)
     raw, fixes = reporting.repair_draft(raw, evidence, uncovered=uncovered)
     fixes = pre_fixes + fixes

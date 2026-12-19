@@ -529,7 +529,9 @@ def _search_hits_relevant(query: str, hits: list[dict[str, Any]], provider_name:
     if not entities:
         return True
     matched = [entity for entity in entities if entity in corpus]
-    if provider_name == "github":
+    if provider_name in {"github", "docs"}:
+        # GitHub 仓库搜索只看项目名/描述；官方文档索引按页面打分，
+        # 多实体查询（如 Flask→FastAPI）往往只命中其中一个站，不能因此整批丢弃。
         return bool(matched)
     relevant_hits = sum(
         1
@@ -671,6 +673,7 @@ _DOCS_HOSTS: dict[str, str] = {
     "langchain": "docs.langchain.com",
     "langsmith": "docs.langchain.com",
     "fastapi": "fastapi.tiangolo.com",
+    "flask": "flask.palletsprojects.com",
     "pydantic": "docs.pydantic.dev",
     "react": "react.dev",
     "chroma": "docs.trychroma.com",

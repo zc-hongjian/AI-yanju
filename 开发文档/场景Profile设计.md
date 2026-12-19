@@ -2,7 +2,7 @@
 
 - 版本：v1.2（已实现 + 检索/抓取加固）
 - 日期：2026-12-10（2026-12-19 增补）
-- 状态：P0 共同底座 + `tech` profile 已落地；`pytest -q` → **378 passed**（新增 69 例）；本文件保留设计依据，实现如有差异以代码为准
+- 状态：P0 共同底座 + `tech` profile 已落地；`pytest -q` → **380 passed**（新增 71 例）；本文件保留设计依据，实现如有差异以代码为准
 - 关联：[质量与可靠性设计.md](质量与可靠性设计.md)、[接口文档.md](接口文档.md)、[测试与验收.md](测试与验收.md)、[检索与抓取加固.md](检索与抓取加固.md)
 
 ## 1. 背景与目标
@@ -14,7 +14,7 @@
 **目标**
 
 1. 场景可插拔：新增场景 = 加一段 JSON + 一个评测集，不改编排拓扑。
-2. 零配置兼容：不传 profile、不设 `AGENT_PROFILE`、不开自动路由时，行为与当前版本完全一致（原 309 个测试一个不改，现共 378 个全绿）。
+2. 零配置兼容：不传 profile、不设 `AGENT_PROFILE`、不开自动路由时，行为与当前版本完全一致（原 309 个测试一个不改，现共 380 个全绿）。
 3. 可按请求选择：`/api/research` 可带 `profile` 字段；CLI 支持 `--profile`。
 4. 参数可调：页数、轮次、报告字数、必需小节、官方源白名单等只改配置，不改代码。
 
@@ -260,7 +260,7 @@ def reset_cache() -> None                         # 测试用
 | P0-8 | `quality.py` | 不改签名；`compute_coverage(..., threshold=...)` 与 `check_coverage` 的 `min_rate` 都由 graph 传 profile 值 | 覆盖率行为可配 | 低 |
 | P0-9 | `web.py` | `ResearchRequest.profile: str = ""`；`GET /api/profiles`；`profile` 非法→400；session 详情带 `profile_id`；`GET /api/config` 返回 profiles | 接口文档同步 | 低 |
 | P0-10 | `main.py` | `--profile` 参数 | CLI 可指定 | 低 |
-| P0-11 | `tests/test_profiles.py`（新增） | 21 个用例 | 与 309 个旧测试一起全绿（共 378） | 低 |
+| P0-11 | `tests/test_profiles.py`（新增） | 21 个用例 | 与 309 个旧测试一起全绿（共 380） | 低 |
 | P0-12 | 文档 | 本文 + `接口文档.md` + `测试与验收.md` 的数量/接口更新 | 文档一致 | 低 |
 
 ### 5.1 `graph.py` 逐点改造
@@ -378,9 +378,9 @@ profile 定义见 4.3。除配置外，还需要以下代码/资产改动：
 | `web.py` | `ResearchRequest.profile`、`GET /api/profiles`、会话 `profile_id`、未知 profile 400 |
 | `main.py` | `--profile` |
 | `evaluation/run_eval.py` | `--profile` / `--dataset`；指标加 `official_source_rate` / `table_rate` / `code_block_rate` |
-| `tests/test_profiles.py` / `tests/test_profile_tech.py` / `tests/test_profile_ui.py` / `tests/test_search_quality.py` | 21 + 22 + 4 + 22 例，全绿（总计 378） |
+| `tests/test_profiles.py` / `tests/test_profile_tech.py` / `tests/test_profile_ui.py` / `tests/test_search_quality.py` | 21 + 23 + 4 + 23 例，全绿（总计 380） |
 
-验收结果：`pytest -q` → **378 passed**；mock 跑 tech 评测集 3 题通过（profile_id/官方源/表格字段均已入库）；
+验收结果：`pytest -q` → **380 passed**；mock 跑 tech 评测集 3 题通过（profile_id/官方源/表格字段均已入库）；
 **20 题真实联网评测**见 [场景二评测结果.md](场景二评测结果.md)：v1 成功 20/20，但官方源占比 5.7%、
 表格率 80%（对比题）、代码块率 60%、平均 139.5s；v2（2026-12-19 检索/抓取加固后）结果见该文档。
 检索与抓取加固的设计与限制见 [检索与抓取加固.md](检索与抓取加固.md)。

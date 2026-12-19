@@ -949,9 +949,14 @@ _CODE_FENCE_RE = re.compile(r"```[a-zA-Z0-9_+\-]*\n.*?```", re.S)
 
 
 def ensure_tech_code_block(
-    draft: str, evidence: Sequence[dict[str, Any]]
+    draft: str,
+    evidence: Sequence[dict[str, Any]],
+    pages: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """技术类报告没有代码块时，从证据原文的围栏代码里补一节（不编造代码）。"""
+    """技术类报告没有代码块时，从证据原文的围栏代码里补一节（不编造代码）。
+
+    证据摘录里没有围栏、但被引用的抓取页面里有围栏（常见于官方文档）时，从页面补一段。
+    """
     text = str(draft or "")
     if "```" in text:
         return text, []
@@ -962,6 +967,26 @@ def ensure_tech_code_block(
             block = match.group(0).strip()
             if block and block not in [existing for _i, existing in blocks]:
                 blocks.append((index, block))
+    if not blocks and pages:
+        cited: dict[str, int] = {}
+        for index, item in enumerate(evidence, start=1):
+            url = str(item.get("source_url") or "").rstrip("/").lower()
+            if url and url not in cited:
+                cited[url] = index
+        for page in pages:
+            index = cited.get(str(page.get("url") or "").rstrip("/").lower())
+            if index is None:
+                continue
+            for match in _CODE_FENCE_RE.finditer(str(page.get("content") or "")):
+                block = match.group(0).strip()
+                if len(block) > 1200:
+                    continue  # 过大的整页代码不适合塞进报告
+                if block and block not in [existing for _i, existing in blocks]:
+                    blocks.append((index, block))
+                if len(blocks) >= 2:
+                    break
+            if len(blocks) >= 2:
+                break
     if not blocks:
         return text, []
     lines: list[str] = ["以下代码/配置摘自证据原文，供核对 API 与参数：", ""]

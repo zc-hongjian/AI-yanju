@@ -197,6 +197,23 @@ def test_code_block_fallback_uses_evidence_fence_only():
     assert any(item["code"] == "inserted_code_block" for item in fixes)
 
 
+def test_code_block_fallback_can_use_cited_fetched_page():
+    evidence = [{"claim": "按文档配置。", "quote": "按文档配置。", "source_url": "https://example.org/doc"}]
+    pages = [
+        {
+            "url": "https://example.org/doc",
+            "content": "Intro\n```python\nfrom fastapi import FastAPI\napp = FastAPI()\n```\nMore",
+        }
+    ]
+    draft = "## 摘要\n\n按文档配置[S1]。\n"
+
+    fixed, fixes = reporting.ensure_tech_code_block(draft, evidence, pages=pages)
+
+    assert "```python" in fixed
+    assert "FastAPI()" in fixed
+    assert any(item["code"] == "inserted_code_block" for item in fixes)
+
+
 def test_code_block_fallback_does_nothing_without_fence():
     evidence = [{"claim": "只有文字。", "quote": "只有文字。", "source_url": "https://example.org/text"}]
     draft = "## 摘要\n\n文字[S1]。\n"
