@@ -455,6 +455,12 @@ def claim_support(claim: Any, quote: Any) -> tuple[float, str]:
         return 0.0, "空引文"
     if claim_text.lower() in quote_text.lower():
         return 1.0, "结论原文包含于引文"
+    # 跨语言证据（中文 claim 对照英文官方文档原文，或反之）无法用词面重叠判断；
+    # 引文已由 filter_evidence 逐字验证来自抓取正文，不能因为翻译而整批丢弃。
+    claim_has_cjk = bool(CJK_CHUNK_RE.search(claim_text))
+    quote_has_cjk = bool(CJK_CHUNK_RE.search(quote_text))
+    if claim_has_cjk != quote_has_cjk:
+        return 0.6, "中英跨语言，词面支持不可判定（引文已逐字命中原文）"
 
     claim_grams = _bigrams(claim_text)
     quote_grams = _bigrams(quote_text)

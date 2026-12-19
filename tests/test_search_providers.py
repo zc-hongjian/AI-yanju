@@ -8,8 +8,8 @@ import tools
 def test_provider_order_prefers_360_for_broad_chinese(monkeypatch):
     monkeypatch.setenv("AGENT_SEARCH_PROVIDERS", "bing,so360,duckduckgo,wikipedia")
     assert tools._provider_order("2025 年 AI Agent 在企业落地的主要挑战是什么")[0].__name__ == "_search_so360"
-    # 具体框架/技术词仍优先 Bing（官方文档更全）
-    assert tools._provider_order("LangGraph 如何实现人工中断")[0].__name__ == "_search_bing"
+    # 已知框架优先查官方文档索引（llms.txt/sitemap）；其余技术词仍优先 Bing
+    assert tools._provider_order("LangGraph 如何实现人工中断")[0].__name__ == "_search_docs_site"
     assert tools._provider_order("BM25 vs vector search")[0].__name__ == "_search_bing"
 
 

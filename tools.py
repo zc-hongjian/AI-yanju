@@ -48,6 +48,11 @@ BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 )
+# 360 对桌面 UA 的异常访问会返回“访问异常页面”；移动 UA 仍能拿到结果（结构不同，见 _search_so360）
+BROWSER_USER_AGENT_MOBILE = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
+)
 WRITE_TOOLS = {"send_email", "save_to_notion"}
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 DEFAULT_PROVIDER_FAILURE_LIMIT = 2
@@ -309,6 +314,29 @@ def reset_provider_breakers() -> None:
         _PROVIDER_FAILURES.clear()
 
 
+_SEARCH_THROTTLE_LOCK = threading.Lock()
+_LAST_SEARCH_AT = 0.0
+
+
+def _throttle_search() -> None:
+    """可选搜索节流：AGENT_SEARCH_MIN_INTERVAL>0 时，两次提供方请求至少间隔 N 秒。
+
+    正常单次研究（几秒钟 5-7 条查询）不需要；批量评测时用来避免触发 360/Bing 的频率限制。
+    """
+    global _LAST_SEARCH_AT
+    try:
+        interval = float(os.getenv("AGENT_SEARCH_MIN_INTERVAL", "0") or 0)
+    except ValueError:
+        interval = 0.0
+    if interval <= 0:
+        return
+    with _SEARCH_THROTTLE_LOCK:
+        wait = _LAST_SEARCH_AT + interval - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_SEARCH_AT = time.monotonic()
+
+
 def _search_web_impl(query: Any, max_results: Any = 5) -> list[dict[str, Any]]:
     query = _require_text(query, "query", max_len=300)
     limit = _coerce_int(max_results, "max_results", default=5, lo=1, hi=10)
@@ -335,6 +363,7 @@ def _search_web_impl(query: Any, max_results: Any = 5) -> list[dict[str, Any]]:
             failures.append(f"搜索时间预算 {budget}s 已用完")
             break
         try:
+            _throttle_search()
             hits = provider(query, limit)
         except Exception as exc:  # noqa: BLE001 - 换下一个提供方
             _mark_provider_failure(name)
@@ -373,6 +402,10 @@ def _provider_order(query: str = "") -> list[Callable[[str, int], list[dict[str,
     """
     raw = os.getenv("AGENT_SEARCH_PROVIDERS", "bing,so360,duckduckgo,wikipedia")
     names = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    if _docs_hosts(query):
+        # 命中已知技术框架时先查官方文档索引（llms.txt / sitemap），不依赖第三方搜索
+        names = [name for name in names if name != "docs"]
+        names.insert(0, "docs")
     if (query or "").lower().find("github") >= 0:
         # GitHub 站内搜索是计划器为技术题生成的官方源查询；通用搜索引擎要么忽略 site:，
         # 要么返回无关页，这里交给 GitHub API 直接找仓库。
@@ -578,12 +611,225 @@ def _search_bing(query: str, limit: int) -> list[dict[str, Any]]:
     return hits
 
 
+_SO360_DESKTOP_BLOCKED_UNTIL = 0.0
+
+
+def _parse_so360_mobile(html: str, query: str, limit: int) -> list[dict[str, Any]]:
+    """移动版 360 结果：div.res-list，真实 URL 在 data-pcurl / m.so.com/jump?u=。"""
+    soup = BeautifulSoup(html, "html.parser")
+    hits: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for block in soup.select("div.res-list"):
+        title_el = block.select_one("h3.res-title") or block.select_one("h3")
+        if title_el is None:
+            continue
+        url = str(block.get("data-pcurl") or "").strip()
+        if not url.startswith("http"):
+            link = block.select_one("a.alink") or title_el.find("a")
+            href = str(link.get("href") if link else "")
+            if "m.so.com/jump" in href:
+                url = (parse_qs(urlparse(href).query).get("u") or [""])[0]
+        if not url.startswith("http") or "so.com/jump" in url:
+            continue
+        if url in seen:
+            continue
+        title = _clean_hit_text(title_el.get_text(" ", strip=True))
+        if not title:
+            continue
+        snippet_el = block.select_one(".summary") or block.select_one("p")
+        snippet = _clean_hit_text(snippet_el.get_text(" ", strip=True)) if snippet_el else ""
+        if not snippet:
+            snippet = _clean_hit_text(block.get_text(" ", strip=True))[:180]
+        seen.add(url)
+        hits.append({"title": title, "url": url, "snippet": snippet, "query": query})
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+def _search_so360_mobile(query: str, limit: int) -> list[dict[str, Any]]:
+    resp = requests.get(
+        "https://www.so.com/s",
+        params={"q": query},
+        headers={
+            "User-Agent": BROWSER_USER_AGENT_MOBILE,
+            "Accept-Language": "zh-CN,zh;q=0.9",
+        },
+        timeout=SEARCH_TIMEOUT,
+    )
+    if resp.status_code >= 400:
+        raise ToolError(f"360 HTTP {resp.status_code}")
+    html = _response_html(resp)
+    if "访问异常" in html:
+        # 移动入口也被限流：抛错让上层计入提供方失败并在本进程内跳过，而不是当成“无结果”
+        raise ToolError("360 访问异常（限流）")
+    return _parse_so360_mobile(html, query, limit)
+
+
+_DOCS_HOSTS: dict[str, str] = {
+    "langgraph": "docs.langchain.com",
+    "langchain": "docs.langchain.com",
+    "langsmith": "docs.langchain.com",
+    "fastapi": "fastapi.tiangolo.com",
+    "pydantic": "docs.pydantic.dev",
+    "react": "react.dev",
+    "chroma": "docs.trychroma.com",
+    "milvus": "milvus.io",
+    "qdrant": "qdrant.tech",
+    "weaviate": "weaviate.io",
+    "llamaindex": "docs.llamaindex.ai",
+    "llama_index": "docs.llamaindex.ai",
+    "crewai": "docs.crewai.com",
+    "vue": "vuejs.org",
+    "nodejs": "nodejs.org",
+    "node.js": "nodejs.org",
+    "django": "docs.djangoproject.com",
+    "pinecone": "docs.pinecone.io",
+    "openai": "platform.openai.com",
+}
+_DOC_SYNONYMS: dict[str, str] = {
+    "不兼容": "migration breaking",
+    "迁移": "migration",
+    "升级": "upgrade",
+    "版本": "version",
+    "对比": "comparison",
+    "区别": "comparison",
+    "差异": "comparison",
+    "选型": "comparison",
+    "安装": "install",
+    "配置": "config",
+    "中断": "interrupt",
+    "流式": "streaming",
+    "性能": "performance",
+    "事件": "events",
+    "启动": "startup",
+    "关闭": "shutdown",
+    "基准": "benchmark",
+}
+_DOCS_INDEX_CACHE: dict[str, tuple[float, list[tuple[str, str]]]] = {}
+
+
+def _docs_hosts(query: str) -> list[str]:
+    text = str(query or "").lower()
+    hosts: list[str] = []
+    for key in sorted(_DOCS_HOSTS, key=len, reverse=True):
+        if key in text:
+            host = _DOCS_HOSTS[key]
+            if host not in hosts:
+                hosts.append(host)
+    return hosts
+
+
+def _parse_llms_links(text: str, host: str) -> list[tuple[str, str]]:
+    links: list[tuple[str, str]] = []
+    for title, url in re.findall(r"\[([^\]]+)\]\(([^)\s]+)\)", str(text or "")):
+        url = url.strip()
+        if url.startswith("/"):
+            url = f"https://{host}{url}"
+        if not url.startswith("http"):
+            continue
+        if url.endswith(".md"):
+            url = url[:-3]
+        links.append((title.strip(), url))
+    return links
+
+
+def _docs_index(host: str) -> list[tuple[str, str]]:
+    """官方文档索引：优先 llms.txt，链接太少再回退 sitemap.xml；进程内缓存 1 小时。"""
+    now = time.monotonic()
+    cached = _DOCS_INDEX_CACHE.get(host)
+    if cached and cached[0] > now:
+        return cached[1]
+    links: list[tuple[str, str]] = []
+    try:
+        resp = requests.get(
+            f"https://{host}/llms.txt",
+            headers={"User-Agent": BROWSER_USER_AGENT},
+            timeout=SEARCH_TIMEOUT,
+        )
+        ctype = str(resp.headers.get("content-type") or "").lower()
+        if resp.status_code == 200 and "html" not in ctype:
+            links = _parse_llms_links(_response_html(resp), host)
+    except Exception:  # noqa: BLE001 - 没有 llms.txt 就走 sitemap
+        links = []
+    if len(links) < 200:
+        # llms.txt 只有少数“分区索引”链接（如 docs.langchain.com 的 21 条）时，再拿 sitemap 补全页面列表
+        try:
+            resp = requests.get(
+                f"https://{host}/sitemap.xml",
+                headers={"User-Agent": BROWSER_USER_AGENT},
+                timeout=SEARCH_TIMEOUT,
+            )
+            if resp.status_code == 200:
+                for loc in re.findall(r"<loc>(.*?)</loc>", _response_html(resp)):
+                    loc = loc.strip()
+                    path = urlparse(loc).path or "/"
+                    if path in ("", "/"):
+                        continue
+                    title = unquote(path.rstrip("/").split("/")[-1]).replace("-", " ").replace("_", " ")
+                    links.append((title[:100], loc))
+        except Exception:  # noqa: BLE001
+            pass
+    unique: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for title, url in links:
+        if url in seen:
+            continue
+        seen.add(url)
+        unique.append((title, url))
+    _DOCS_INDEX_CACHE[host] = (now + 3600, unique)
+    return unique
+
+
+def _search_docs_site(query: str, limit: int) -> list[dict[str, Any]]:
+    """官方文档站内检索：llms.txt / sitemap.xml 索引 + 关键词打分（不依赖第三方搜索）。"""
+    hosts = _docs_hosts(query)
+    if not hosts:
+        return []
+    tokens = _query_relevance_tokens(query)
+    lowered = str(query or "")
+    for zh, en in _DOC_SYNONYMS.items():
+        if zh in lowered:
+            tokens.extend(en.split())
+    tokens = list(dict.fromkeys(tokens))
+    if not tokens:
+        return []
+    hits: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    per_host = max(1, limit // max(1, min(len(hosts), 3)))
+    for host in hosts[:3]:
+        scored: list[tuple[int, str, str]] = []
+        for title, url in _docs_index(host):
+            haystack = f"{title} {url}".lower()
+            score = sum(1 for token in tokens if token in haystack)
+            if score:
+                scored.append((score, title, url))
+        scored.sort(key=lambda item: -item[0])
+        for score, title, url in scored[:per_host]:
+            if url in seen:
+                continue
+            seen.add(url)
+            hits.append(
+                {
+                    "title": title or url,
+                    "url": url,
+                    "snippet": f"官方文档索引命中（{host}，匹配 {score} 个关键词）",
+                    "query": query,
+                }
+            )
+    return hits[:limit]
+
+
 def _search_so360(query: str, limit: int) -> list[dict[str, Any]]:
     """360 搜索（so.com）。中文宽泛问题的结果通常比 Bing 更贴近主题。
 
     结果链接是 360 的跳转地址，但 <a data-mdurl="..."> 里保存了真实 URL，直接取用，
-    避免每个结果都再发一次跳转请求。
+    避免每个结果都再发一次跳转请求。桌面 UA 被限流（“访问异常页面”）时自动切移动版，
+    并在本进程内冷却 10 分钟，避免每个查询都重复撞桌面入口。
     """
+    global _SO360_DESKTOP_BLOCKED_UNTIL
+    if time.monotonic() < _SO360_DESKTOP_BLOCKED_UNTIL:
+        return _search_so360_mobile(query, limit)
     resp = requests.get(
         "https://www.so.com/s",
         params={"q": query},
@@ -595,7 +841,11 @@ def _search_so360(query: str, limit: int) -> list[dict[str, Any]]:
     )
     if resp.status_code >= 400:
         raise ToolError(f"360 HTTP {resp.status_code}")
-    soup = BeautifulSoup(_response_html(resp), "html.parser")
+    html = _response_html(resp)
+    if "访问异常页面" in html:
+        _SO360_DESKTOP_BLOCKED_UNTIL = time.monotonic() + 600
+        return _search_so360_mobile(query, limit)
+    soup = BeautifulSoup(html, "html.parser")
     hits: list[dict[str, Any]] = []
     seen: set[str] = set()
     for block in soup.select("li.res-list"):
@@ -627,7 +877,9 @@ def _search_so360(query: str, limit: int) -> list[dict[str, Any]]:
         )
         if len(hits) >= limit:
             break
-    return hits
+    if hits:
+        return hits
+    return _search_so360_mobile(query, limit)
 
 
 def _search_duckduckgo(query: str, limit: int) -> list[dict[str, Any]]:
@@ -800,6 +1052,7 @@ SEARCH_PROVIDERS.update(
         "duckduckgo": _search_duckduckgo,
         "wikipedia": _search_wikipedia,
         "github": _search_github,
+        "docs": _search_docs_site,
     }
 )
 

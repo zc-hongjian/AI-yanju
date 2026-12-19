@@ -297,6 +297,23 @@ def test_fetch_attempt_cap_expands_after_failed_hosts(monkeypatch):
     assert len(calls) == 8
 
 
+def test_cross_language_evidence_is_not_dropped():
+    import quality
+
+    evidence = [
+        {
+            "claim": "FastAPI 用 lifespan 管理启动和关闭事件。",
+            "quote": "Use lifespan to handle startup and shutdown events in FastAPI.",
+            "source_url": "https://fastapi.tiangolo.com/advanced/lifespan/",
+        }
+    ]
+
+    kept, summary = quality.verify_evidence(evidence)
+
+    assert len(kept) == 1
+    assert summary["unsupported"] == 0
+
+
 def test_api_profiles_endpoint_lists_profiles():
     from fastapi.testclient import TestClient
 

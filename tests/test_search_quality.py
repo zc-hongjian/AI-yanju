@@ -8,6 +8,40 @@ import tools
 
 
 # ---------------------------------------------------------------- 搜索相关性门
+def test_docs_site_provider_matches_official_index(monkeypatch):
+    monkeypatch.setattr(
+        tools,
+        "_docs_index",
+        lambda host: [
+            ("Interrupts", "https://docs.langchain.com/oss/python/langgraph/interrupts"),
+            ("Overview", "https://docs.langchain.com/oss/python/langgraph/overview"),
+            ("Streaming", "https://docs.langchain.com/oss/python/langgraph/streaming"),
+        ],
+    )
+
+    hits = tools._search_docs_site("LangGraph interrupt", 5)
+
+    assert hits[0]["url"] == "https://docs.langchain.com/oss/python/langgraph/interrupts"
+    assert "官方文档索引命中" in hits[0]["snippet"]
+
+
+def test_provider_order_prefers_docs_for_known_frameworks(monkeypatch):
+    monkeypatch.setenv("AGENT_SEARCH_PROVIDERS", "bing,so360,duckduckgo,wikipedia")
+
+    assert tools._provider_order("FastAPI lifespan 事件")[0].__name__ == "_search_docs_site"
+    # 显式要 GitHub 的查询仍优先 GitHub
+    assert tools._provider_order("pydantic GitHub release")[0].__name__ == "_search_github"
+
+
+def test_llms_links_strip_markdown_suffix():
+    links = tools._parse_llms_links(
+        "- [useOptimistic](https://react.dev/reference/react/useOptimistic.md)",
+        "react.dev",
+    )
+
+    assert links == [("useOptimistic", "https://react.dev/reference/react/useOptimistic")]
+
+
 def test_relevance_gate_rejects_poisoned_bing_results():
     query = "Chroma 和 Milvus 怎么选型"
     poisoned = [
@@ -46,6 +80,39 @@ def test_chinese_question_uses_latin_entities_not_noise_bigrams():
     assert kind == "latin"
     assert entities == ["pydantic"]
     assert tools._search_hits_relevant(query, hits, "so360") is True
+
+
+def test_so360_falls_back_to_mobile_when_desktop_blocked(monkeypatch):
+    monkeypatch.setattr(tools, "_SO360_DESKTOP_BLOCKED_UNTIL", 0.0)
+    mobile_html = (
+        '<html><body>'
+        '<div class="g-card res-list" data-pcurl="https://react.dev/reference/react/useOptimistic">'
+        '<h3 class="res-title">React useOptimistic – React</h3>'
+        '<p class="g-main summary">useOptimistic 让你在异步操作完成前先更新界面。</p>'
+        '</div>'
+        '</body></html>'
+    )
+
+    class _Resp:
+        status_code = 200
+        headers = {"content-type": "text/html; charset=utf-8"}
+
+        def __init__(self, text):
+            self.content = text.encode("utf-8")
+
+    def fake_get(url, **kwargs):
+        ua = str((kwargs.get("headers") or {}).get("User-Agent") or "")
+        if "iPhone" in ua:
+            return _Resp(mobile_html)
+        return _Resp("<html><head><title>访问异常页面</title></head><body></body></html>")
+
+    monkeypatch.setattr(tools.requests, "get", fake_get)
+
+    hits = tools._search_so360("React 19 useOptimistic 作用", 5)
+
+    assert hits[0]["url"] == "https://react.dev/reference/react/useOptimistic"
+    assert "useOptimistic" in hits[0]["title"]
+    assert tools._SO360_DESKTOP_BLOCKED_UNTIL > 0
 
 
 def test_search_web_skips_irrelevant_provider(monkeypatch):
