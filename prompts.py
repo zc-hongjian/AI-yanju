@@ -237,9 +237,13 @@ def summarize_system(
     extra: list[str] = []
     if schema == "tech":
         extra.append(
-            "本场景是技术选型：每条证据额外输出 kind（api/config/version/benchmark/migration/opinion）、"
+            "本场景是技术选型：每条证据额外输出 tech_kind（api/config/version/benchmark/migration/opinion）、"
             "version（文中出现的版本号，没有写空串）、applies_to（适用版本/平台/部署方式，没有写空串）。"
-            "代码与配置参数必须逐字保留在 quote 中。"
+            "这些字段与现有字段同层输出，不要省略；代码与配置参数必须逐字保留在 quote 中。"
+        )
+        extra.append(
+            "若用户问题涉及迁移/升级/版本差异：优先提取“版本号、变更点、兼容性、迁移步骤、破坏性变化”的"
+            "完整原文；claim 必须写清“在哪个版本/条件下、什么行为发生变化”，不要只写成泛泛的定义或评价。"
         )
     elif schema == "market":
         extra.append(
@@ -376,6 +380,15 @@ def _evidence_meta(item: dict[str, Any]) -> str:
     stance = str(item.get("stance") or "").strip()
     if stance:
         parts.append(f"立场: {stance}")
+    tech_kind = str(item.get("tech_kind") or "").strip()
+    if tech_kind:
+        parts.append(f"技术类型: {tech_kind}")
+    version = str(item.get("version") or "").strip()
+    if version:
+        parts.append(f"版本: {version}")
+    applies_to = str(item.get("applies_to") or "").strip()
+    if applies_to:
+        parts.append(f"适用: {applies_to}")
     numbers = item.get("numbers") or []
     if isinstance(numbers, list) and numbers:
         parts.append("数字: " + "；".join(str(value) for value in numbers[:4]))

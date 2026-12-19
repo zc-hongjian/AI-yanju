@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import base64
 import ipaddress
 import os
 import re
@@ -311,15 +312,22 @@ def reset_provider_breakers() -> None:
 def _search_web_impl(query: Any, max_results: Any = 5) -> list[dict[str, Any]]:
     query = _require_text(query, "query", max_len=300)
     limit = _coerce_int(max_results, "max_results", default=5, lo=1, hi=10)
-    cache_key = f"{limit}|{' '.join(query.split())}"
+    cache_key = f"v2|{limit}|{' '.join(query.split())}"
     cached = cache.get_value("search", cache_key)
     if isinstance(cached, list) and cached:
         return cached
     budget = float(os.getenv("AGENT_SEARCH_TIMEOUT", "20"))
     deadline = time.monotonic() + budget
     failures: list[str] = []
+    relevance_gate = os.getenv("AGENT_SEARCH_RELEVANCE_GATE", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
     for provider in _provider_order(query):
         name = provider.__name__
+        short_name = name.removeprefix("_search_")
         if _provider_tripped(name):
             failures.append(f"{name}: 连续失败，已跳过")
             continue
@@ -333,9 +341,13 @@ def _search_web_impl(query: Any, max_results: Any = 5) -> list[dict[str, Any]]:
             failures.append(f"{name}: {exc}")
             continue
         if hits:
+            if relevance_gate and not _search_hits_relevant(query, hits, short_name):
+                failures.append(f"{name}: 结果与查询不相关，已跳过")
+                continue
             _reset_provider_failure(name)
             for idx, hit in enumerate(hits):
                 hit.setdefault("score", round(max(0.5, 0.95 - idx * 0.05), 2))
+                hit.setdefault("provider", short_name)
             results = hits[:limit]
             cache.put_value("search", cache_key, results)
             return results
@@ -345,8 +357,10 @@ def _search_web_impl(query: Any, max_results: Any = 5) -> list[dict[str, Any]]:
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _SPECIFIC_TECH_RE = re.compile(
-    r"langgraph|langchain|llamaindex|crewai|autogen|dify|fastapi|django|react|vue|bm25|milvus|"
-    r"interrupt|checkpointer|mcp|gpt|claude|llama|qwen|deepseek",
+    r"langgraph|langchain|llamaindex|llama_index|crewai|autogen|dify|fastapi|django|react|vue|"
+    r"bm25|milvus|chroma|qdrant|weaviate|pgvector|pinecone|pydantic|openai|anthropic|claude|"
+    r"llama|qwen|deepseek|ollama|langsmith|nodejs|node\.js|vite|next\.js|typescript|"
+    r"interrupt|checkpointer|mcp|gpt",
     re.IGNORECASE,
 )
 
@@ -359,6 +373,11 @@ def _provider_order(query: str = "") -> list[Callable[[str, int], list[dict[str,
     """
     raw = os.getenv("AGENT_SEARCH_PROVIDERS", "bing,so360,duckduckgo,wikipedia")
     names = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    if (query or "").lower().find("github") >= 0:
+        # GitHub 站内搜索是计划器为技术题生成的官方源查询；通用搜索引擎要么忽略 site:，
+        # 要么返回无关页，这里交给 GitHub API 直接找仓库。
+        names = [name for name in names if name != "github"]
+        names.insert(0, "github")
     if (
         _CJK_RE.search(query or "")
         and not _SPECIFIC_TECH_RE.search(query or "")
@@ -389,11 +408,141 @@ def _clean_hit_text(text: str) -> str:
     return "" if is_garbled(text) else text
 
 
+# 搜索相关性门：Bing 在部分网络环境下会返回与查询毫不相干的页面（翻译/酒店/羽绒被），
+# 只按“非空结果”判定会把垃圾结果当成命中，导致后续抓取全是无效 URL。
+_QUERY_STOPWORDS = {
+    "the", "and", "for", "with", "from", "how", "what", "why", "which", "when", "where",
+    "to", "of", "in", "on", "at", "by", "is", "are", "or", "an", "as", "it", "be",
+    "docs", "doc", "documentation", "official", "guide", "tutorial", "example", "examples",
+    "code", "release", "releases", "notes", "github", "benchmark", "comparison", "compare",
+    "versus", "vs", "site", "http", "https", "www", "com", "api", "using", "use",
+}
+# GitHub 仓库搜索只看项目名：把“迁移/中断/配置/版本号”等特征词也去掉，只留项目名
+_GITHUB_STOPWORDS = _QUERY_STOPWORDS | {
+    "agent", "agents", "migration", "migrate", "upgrade", "setup", "install",
+    "configuration", "config", "interrupt", "interrupts",
+}
+_QUERY_STOP_BIGRAMS = {
+    "如何", "怎么", "什么", "哪些", "主要", "原因", "实现", "使用", "方案", "问题", "方法", "步骤",
+    "最新", "版本", "官方", "文档", "教程", "示例", "代码", "介绍", "分析", "是什", "有哪", "可以",
+    "是否", "以及", "我们", "一个", "这个", "那个", "进行", "通过", "需要", "应该", "为什",
+}
+
+
+def _query_relevance_tokens(query: str) -> list[str]:
+    """从查询里抽“可验证的主题词”：英文词 + 中文 bigram（去掉问句/文档类泛词）。"""
+    text = re.sub(r"(?i)site:\S+", " ", str(query or ""))
+    tokens: list[str] = []
+    for word in re.findall(r"[a-zA-Z][a-zA-Z0-9_+#.-]{2,}", text.lower()):
+        word = word.strip(".-")
+        if len(word) >= 2 and word not in _QUERY_STOPWORDS:
+            tokens.append(word)
+    for chunk in re.findall(r"[\u4e00-\u9fff]{2,}", text):
+        for index in range(len(chunk) - 1):
+            bigram = chunk[index : index + 2]
+            if bigram not in _QUERY_STOP_BIGRAMS:
+                tokens.append(bigram)
+    return list(dict.fromkeys(tokens))[:12]
+
+
+def _site_tokens(query: str) -> list[str]:
+    """site: 查询的域名关键词（如 site:fastapi.tiangolo.com → fastapi/tiangolo）。"""
+    match = re.search(r"(?i)site:([^\s]+)", str(query or ""))
+    if not match:
+        return []
+    host = match.group(1).lower().strip("/")
+    generic = {"www", "com", "org", "net", "cn", "io", "dev", "ai", "co", "docs", "doc"}
+    return [part for part in host.split(".") if part and part not in generic]
+
+
+def _query_entities(query: str) -> tuple[list[str], str]:
+    """相关性判定用的“主体词”：
+
+    - 查询里有英文/技术名（LangGraph、Pydantic、Chroma…）时，只用这些词，避免中文问句
+      产生的“的主/要不/化概”这类噪声 bigram 把正确结果误杀；
+    - 纯中文查询才退回中文 bigram；版本号（v1/v2/2.0）不作为主体词。
+    """
+    text = re.sub(r"(?i)site:\S+", " ", str(query or ""))
+    latin: list[str] = []
+    for word in re.findall(r"[a-zA-Z][a-zA-Z0-9_+#.-]{1,}", text.lower()):
+        word = word.strip(".-")
+        if (
+            len(word) >= 2
+            and word not in _QUERY_STOPWORDS
+            and not re.fullmatch(r"v?\d+(?:\.\d+)*", word)
+        ):
+            latin.append(word)
+    latin = list(dict.fromkeys(latin))[:6]
+    if latin:
+        return latin, "latin"
+    return _query_relevance_tokens(text)[:8], "cjk"
+
+
+def _search_hits_relevant(query: str, hits: list[dict[str, Any]], provider_name: str = "") -> bool:
+    """结果是否与查询相关：主体词命中足够多，且 site: 域名词必须出现。
+
+    - 英文技术名主体词：1 个要求命中 1 个；2 个要求都命中（避免 Chroma 结果冒充 Chroma vs Milvus）；
+      3 个及以上要求至少命中 2 个且 ≥50%；
+    - 纯中文查询（bigram 噪声大）：≥2 个且覆盖率 ≥35%；
+    - GitHub 仓库搜索只看项目名/描述，放宽为“至少命中 1 个主体词”。
+    """
+    entities, kind = _query_entities(query)
+    corpus = " ".join(
+        f"{hit.get('title', '')} {hit.get('snippet', '')}" for hit in hits
+    ).lower()
+    site_tokens = _site_tokens(query)
+    if site_tokens and not any(token in corpus for token in site_tokens):
+        return False
+    if not entities:
+        return True
+    matched = [entity for entity in entities if entity in corpus]
+    if provider_name == "github":
+        return bool(matched)
+    relevant_hits = sum(
+        1
+        for hit in hits
+        if any(entity in f"{hit.get('title', '')} {hit.get('snippet', '')}".lower() for entity in entities)
+    )
+    if relevant_hits < 1:
+        return False
+    if kind == "cjk":
+        return len(matched) >= 2 and len(matched) / len(entities) >= 0.35
+    if len(entities) == 1:
+        return len(matched) >= 1
+    if len(entities) == 2:
+        return len(matched) >= 2
+    return len(matched) >= max(2, (len(entities) + 1) // 2)
+
+
+def _unwrap_bing_url(url: str) -> str:
+    """Bing 有时把结果包成 bing.com/ck/a?...&u=a1<base64>，解出真实 URL 再抓取。"""
+    raw = str(url or "").strip()
+    if "bing.com/ck/a" not in raw.lower():
+        return raw
+    try:
+        params = parse_qs(urlparse(raw).query)
+        value = (params.get("u") or [""])[0]
+        if value.startswith("a1"):
+            value = value[2:]
+        value += "=" * (-len(value) % 4)
+        decoded = base64.urlsafe_b64decode(value.encode("ascii")).decode("utf-8", "ignore")
+        if decoded.startswith(("http://", "https://")):
+            return decoded
+    except Exception:  # noqa: BLE001 - 解不出来就保留原链接
+        pass
+    return raw
+
+
 def _search_bing(query: str, limit: int) -> list[dict[str, Any]]:
-    """Bing 网页搜索（HTML 解析）。在国内网络通常可用，作为首选提供方。"""
+    """Bing 网页搜索（HTML 解析）。
+
+    默认用 cn.bing.com：实测 www.bing.com 在当前网络会返回与查询无关的页面；
+    结果链接若是 bing.com/ck/a 跳转，先解码成真实 URL，避免后续抓取整批失败。
+    """
+    endpoint = (os.getenv("AGENT_BING_URL") or "https://cn.bing.com/search").strip()
     resp = requests.get(
-        "https://www.bing.com/search",
-        params={"q": query, "setlang": "en"},
+        endpoint,
+        params={"q": query, "setlang": "zh-CN"},
         headers={
             "User-Agent": BROWSER_USER_AGENT,
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
@@ -408,7 +557,7 @@ def _search_bing(query: str, limit: int) -> list[dict[str, Any]]:
         link = block.select_one("h2 a")
         if link is None:
             continue
-        url = str(link.get("href") or "").strip()
+        url = _unwrap_bing_url(str(link.get("href") or "").strip())
         if not url.startswith("http"):
             continue
         title = _clean_hit_text(link.get_text(" ", strip=True))
@@ -563,12 +712,94 @@ def _search_wikipedia(query: str, limit: int) -> list[dict[str, Any]]:
     return hits
 
 
+def _github_query_terms(query: str) -> str:
+    """把“项目 release changelog site:github.com”之类的查询压成仓库搜索词。"""
+    cleaned = re.sub(r"(?i)site:\S+", " ", str(query or ""))
+    cleaned = re.sub(
+        r"(?i)\b(github|release|releases|changelog|change\s*log|repo|repository)\b", " ", cleaned
+    )
+    cleaned = cleaned.replace("官方文档", " ").replace("release notes", " ")
+    latin = [
+        word.lower()
+        for word in re.findall(r"[A-Za-z][A-Za-z0-9_.+#-]{1,}", cleaned)
+        if word.lower() not in _GITHUB_STOPWORDS and not re.fullmatch(r"v?\d+(?:\.\d+)*", word.lower())
+    ]
+    if latin:
+        return " ".join(latin[:2])
+    return " ".join(_query_relevance_tokens(cleaned)[:2])
+
+
+def _search_github(query: str, limit: int) -> list[dict[str, Any]]:
+    """GitHub 仓库搜索（官方源）：按项目名精确找仓库，返回主页 URL 由 fetch_page 抓 README。
+
+    每个主题词用 ``in:name`` 只取 stars 最高的 1 个仓库（避免仓库搜索把无关项目排到前面）。
+    """
+    terms = _github_query_terms(query).split()
+    if not terms:
+        return []
+    headers = {
+        "User-Agent": BROWSER_USER_AGENT,
+        "Accept": "application/vnd.github+json",
+    }
+    token = (os.getenv("GITHUB_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    hits: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    errors: list[str] = []
+    for term in terms[:2]:
+        if len(hits) >= limit:
+            break
+        try:
+            resp = requests.get(
+                "https://api.github.com/search/repositories",
+                params={"q": f"{term} in:name", "per_page": 1, "sort": "stars"},
+                headers=headers,
+                timeout=(5, 12),
+            )
+        except Exception as exc:  # noqa: BLE001 - 单个词失败继续试下一个
+            errors.append(f"{term}: {exc}")
+            continue
+        if resp.status_code in {403, 429}:
+            errors.append(f"{term}: HTTP {resp.status_code}（限流）")
+            continue
+        if resp.status_code >= 400:
+            errors.append(f"{term}: HTTP {resp.status_code}")
+            continue
+        try:
+            data = resp.json()
+        except ValueError:
+            continue
+        for item in (data.get("items") or [])[:1]:
+            full_name = str(item.get("full_name") or "").strip()
+            url = str(item.get("html_url") or "").strip()
+            if not full_name or not url.startswith("https://github.com/") or url in seen:
+                continue
+            stars = int(item.get("stargazers_count") or 0)
+            if stars < 30:
+                continue
+            seen.add(url)
+            description = str(item.get("description") or "").strip()
+            hits.append(
+                {
+                    "title": f"{full_name} — {description}"[:160],
+                    "url": url,
+                    "snippet": f"GitHub 仓库，stars={stars}；{description}"[:300],
+                    "query": query,
+                }
+            )
+    if not hits and errors:
+        raise ToolError("GitHub 搜索失败：" + "；".join(errors[:2]))
+    return hits
+
+
 SEARCH_PROVIDERS.update(
     {
         "bing": _search_bing,
         "so360": _search_so360,
         "duckduckgo": _search_duckduckgo,
         "wikipedia": _search_wikipedia,
+        "github": _search_github,
     }
 )
 
@@ -581,7 +812,8 @@ def _fetch_with_safe_redirects(url: str, *, max_hops: int = 4) -> requests.Respo
         resp = requests.get(
             current,
             headers={
-                "User-Agent": USER_AGENT,
+                # 用浏览器 UA：CSDN 等站点对“ResearchAssistantMVP/1.0”这类自报家门 UA 直接返回 521
+                "User-Agent": BROWSER_USER_AGENT,
                 "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9",
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             },
@@ -644,15 +876,28 @@ def _extract_article(html: str) -> tuple[str, list[str], int]:
     return title, parts, len(parts)
 
 
-def _fetch_page_impl(url: Any) -> dict[str, Any]:
-    url = _require_text(url, "url", max_len=2000)
-    _assert_safe_url(url)
-    cache_key = cache.normalize_url(url)
-    cached = cache.get_value(FETCH_CACHE_KIND, cache_key)
-    if isinstance(cached, dict) and cached.get("content"):
-        hit = dict(cached)
-        hit["cached"] = True
-        return hit
+_META_REFRESH_RE = re.compile(r"(?i)url\s*=\s*['\"]?([^'\"\s;>]+)")
+
+
+def _meta_refresh_target(html: str, base_url: str) -> str | None:
+    """识别 <meta http-equiv="refresh" content="0; url=..."> 型跳转页并返回目标 URL。
+
+    部分文档站（如 fastapi.tiangolo.com 旧路径）返回 200 的跳转壳页：
+    直接按正文提取会得到 <120 字而判失败，这里先跟到真实页面。
+    """
+    soup = BeautifulSoup(html or "", "html.parser")
+    meta = soup.find("meta", attrs={"http-equiv": re.compile(r"refresh", re.I)})
+    if not meta:
+        return None
+    match = _META_REFRESH_RE.search(str(meta.get("content") or ""))
+    if not match:
+        return None
+    target = urljoin(base_url, match.group(1).strip())
+    return target if target.startswith(("http://", "https://")) else None
+
+
+def _fetch_direct_page(url: str, _meta_hops: int = 0) -> dict[str, Any]:
+    """直连抓取并抽正文；失败抛 ToolError/NonRetryableToolError（由上层决定是否 Reader 降级）。"""
     try:
         resp = _fetch_with_safe_redirects(url)
     except requests.exceptions.SSLError as exc:
@@ -678,6 +923,9 @@ def _fetch_page_impl(url: Any) -> dict[str, Any]:
         resp.close()
     # 不用 resp.text：很多站点 charset 声明缺失或写错，统一从原始字节探测编码
     html, encoding = decode_body(raw, content_type_header)
+    meta_target = _meta_refresh_target(html, url)
+    if meta_target and meta_target != url and _meta_hops < 2:
+        return _fetch_direct_page(meta_target, _meta_hops + 1)
     title, parts, _ = _extract_article(html)
     if not title:
         title = url
@@ -688,7 +936,7 @@ def _fetch_page_impl(url: Any) -> dict[str, Any]:
         raise NonRetryableToolError(f"正文疑似乱码（已丢弃 {dropped_blocks} 个段落）")
     if len(content) < 120:
         raise NonRetryableToolError("正文提取失败（内容过短，可能是 JS 渲染页面或编码无法识别）")
-    payload = {
+    return {
         "url": url,
         "title": title[:200],
         "content": content,
@@ -696,6 +944,126 @@ def _fetch_page_impl(url: Any) -> dict[str, Any]:
         "encoding": encoding,
         "dropped_blocks": dropped_blocks,
     }
+
+
+def _reader_fallback_enabled() -> bool:
+    """直连失败后是否用 Reader 代理再取一次（默认开；设置 AGENT_READER_FALLBACK=0 关闭）。"""
+    return os.getenv("AGENT_READER_FALLBACK", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+_READER_COOLDOWN_UNTIL = 0.0
+
+
+def _reader_available() -> bool:
+    """Reader 被限流后冷却一段时间，避免同一批页面连续撞 403。"""
+    return time.monotonic() >= _READER_COOLDOWN_UNTIL
+
+
+def _reader_mark_cooldown() -> None:
+    global _READER_COOLDOWN_UNTIL
+    try:
+        seconds = float(os.getenv("AGENT_READER_COOLDOWN", "30"))
+    except ValueError:
+        seconds = 30.0
+    _READER_COOLDOWN_UNTIL = time.monotonic() + max(0.0, seconds)
+
+
+def _reader_endpoint(url: str) -> str:
+    prefix = (os.getenv("AGENT_READER_URL") or "https://r.jina.ai/").strip()
+    if not prefix.endswith("/"):
+        prefix += "/"
+    return prefix + url
+
+
+def _reader_should_try(exc: Exception) -> bool:
+    """404/410 是确定性不存在，不值得再走 Reader；其余（5xx/超时/SSL/JS 空页/非 HTML）都试。"""
+    text = str(exc)
+    return not any(code in text for code in ("HTTP 404", "HTTP 410"))
+
+
+def _fetch_via_reader(url: str) -> dict[str, Any]:
+    """用 Reader 代理（默认 r.jina.ai）绕过 JS 渲染/反爬/证书问题，返回纯文本正文。"""
+    timeout = float(os.getenv("AGENT_READER_TIMEOUT", "12"))
+    headers = {
+        # Reader 对完整 Chrome UA 会返回 403；实测精简 UA 可用
+        "User-Agent": "Mozilla/5.0",
+        # Jina 会缓存“Redirecting...”快照；强制 no-cache 才能拿到跳转后的正文
+        "X-No-Cache": "true",
+    }
+    key = (os.getenv("AGENT_READER_KEY") or "").strip()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    resp = requests.get(_reader_endpoint(url), headers=headers, timeout=timeout)
+    try:
+        if resp.status_code in {403, 429}:
+            _reader_mark_cooldown()
+            raise NonRetryableToolError(
+                f"reader HTTP {resp.status_code}（免费额度限流，已冷却 {os.getenv('AGENT_READER_COOLDOWN', '30')}s）"
+            )
+        if resp.status_code >= 400:
+            raise ToolError(f"reader HTTP {resp.status_code}")
+        raw = resp.content[:MAX_BYTES]
+    finally:
+        resp.close()
+    text = raw.decode("utf-8", errors="replace")
+    title = ""
+    content_lines: list[str] = []
+    after_marker = False
+    for line in text.splitlines():
+        if line.startswith("Title:"):
+            title = line.split(":", 1)[1].strip()
+            continue
+        if line.startswith("URL Source:"):
+            continue
+        if line.startswith("Markdown Content:"):
+            after_marker = True
+            continue
+        if after_marker:
+            content_lines.append(line)
+    body = "\n".join(content_lines).strip() if after_marker else text.strip()
+    content = clean_text(body)[:MAX_PAGE_CHARS].strip()
+    if len(content) < 120:
+        raise NonRetryableToolError("reader 提取内容过短")
+    return {
+        "url": url,
+        "title": (title or url)[:200],
+        "content": content,
+        "chars": len(content),
+        "encoding": "utf-8",
+        "dropped_blocks": 0,
+        "via_reader": True,
+    }
+
+
+def _fetch_page_impl(url: Any) -> dict[str, Any]:
+    url = _require_text(url, "url", max_len=2000)
+    _assert_safe_url(url)
+    cache_key = cache.normalize_url(url)
+    cached = cache.get_value(FETCH_CACHE_KIND, cache_key)
+    if isinstance(cached, dict) and cached.get("content"):
+        hit = dict(cached)
+        hit["cached"] = True
+        return hit
+    try:
+        payload = _fetch_direct_page(url)
+    except Exception as exc:  # noqa: BLE001 - 直连失败后尝试 Reader 降级
+        if (
+            not _reader_fallback_enabled()
+            or not _reader_available()
+            or not _reader_should_try(exc)
+        ):
+            raise
+        try:
+            payload = _fetch_via_reader(url)
+        except Exception as reader_exc:  # noqa: BLE001 - Reader 也失败则保留原错误信息
+            message = f"{exc}；Reader 降级失败：{reader_exc}"
+            print(
+                f"[研究助手] Reader 降级失败（{type(reader_exc).__name__}）：{url} -> {reader_exc}",
+                flush=True,
+            )
+            if isinstance(exc, NonRetryableToolError):
+                raise NonRetryableToolError(message) from exc
+            raise ToolError(message) from exc
     cache.put_value(FETCH_CACHE_KIND, cache_key, payload)
     return payload
 

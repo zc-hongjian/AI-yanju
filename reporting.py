@@ -896,6 +896,83 @@ def ensure_market_table(
     ]
 
 
+def _insert_section_before_analysis(
+    draft: str, title: str, lines: Sequence[str]
+) -> str:
+    """在「分析与推演」之前插入一个小节（没有该小节时追加到最后）。"""
+    body, marker, source = str(draft or "").partition("## 来源清单")
+    sections = _split_sections(body)
+    insert_at = next(
+        (index for index, (name, _lines) in enumerate(sections) if name == ANALYSIS_TITLE),
+        len(sections),
+    )
+    sections.insert(insert_at, (title, list(lines)))
+    result = _render_sections(sections)
+    if marker:
+        result = result.rstrip() + "\n\n" + marker.strip() + source
+    return result.strip() + "\n"
+
+
+def ensure_comparison_table(
+    draft: str, evidence: Sequence[dict[str, Any]]
+) -> tuple[str, list[dict[str, Any]]]:
+    """对比报告缺表时的确定性兜底：用证据卡片拼一张“证据要点”表。
+
+    这是降级兜底（正常路径由模型写维度 × 对象的对比表）；只保证“有可溯源表格”，
+    不假装完成了 A/B 逐维对比——表头写「对比项 / 证据要点 / 来源」，避免误导。
+    """
+    text = str(draft or "")
+    if has_markdown_table(text):
+        return text, []
+    rows: list[str] = []
+    for index, item in enumerate(evidence, start=1):
+        claim = " ".join(
+            str(item.get("claim") or item.get("quote") or "").split()
+        )[:100].replace("|", "\\|")
+        if not claim:
+            continue
+        rows.append(f"| 证据 {index} | {claim} | [S{index}] |")
+    if not rows:
+        return text, []
+    table_lines = [
+        "| 对比项 | 证据要点 | 来源 |",
+        "| --- | --- | --- |",
+        *rows[:5],
+    ]
+    result = _insert_section_before_analysis(text, "对比矩阵", table_lines)
+    return result, [
+        {"code": "inserted_comparison_table", "detail": f"用证据补充对比表 {min(len(rows), 5)} 行"}
+    ]
+
+
+_CODE_FENCE_RE = re.compile(r"```[a-zA-Z0-9_+\-]*\n.*?```", re.S)
+
+
+def ensure_tech_code_block(
+    draft: str, evidence: Sequence[dict[str, Any]]
+) -> tuple[str, list[dict[str, Any]]]:
+    """技术类报告没有代码块时，从证据原文的围栏代码里补一节（不编造代码）。"""
+    text = str(draft or "")
+    if "```" in text:
+        return text, []
+    blocks: list[tuple[int, str]] = []
+    for index, item in enumerate(evidence, start=1):
+        quote = str(item.get("quote") or "")
+        for match in _CODE_FENCE_RE.finditer(quote):
+            block = match.group(0).strip()
+            if block and block not in [existing for _i, existing in blocks]:
+                blocks.append((index, block))
+    if not blocks:
+        return text, []
+    lines: list[str] = ["以下代码/配置摘自证据原文，供核对 API 与参数：", ""]
+    for index, block in blocks[:2]:
+        lines.extend([block, "", f"（来源 [S{index}]）", ""])
+    result = _insert_section_before_analysis(text, "代码与配置", lines)
+    return result, [
+        {"code": "inserted_code_block", "detail": f"从证据补入 {min(len(blocks), 2)} 段代码/配置"}
+    ]
+
+
 def ensure_controversy_balance(draft: str) -> tuple[str, list[dict[str, Any]]]:
     """争议类报告只找到一方观点时，明确写入“未找到另一方公开观点”，不伪造平衡。"""
     text = str(draft or "")

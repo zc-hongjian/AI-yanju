@@ -57,7 +57,7 @@
       "description": "面向开发者的技术雷达：官方文档优先、版本与参数准确、A/B/C 对比矩阵",
       "match": ["LangChain", "LangGraph", "RAG", "向量数据库", "Chroma", "Milvus", "选型", "技术栈", "SDK", "API"],
       "plan": {
-        "sub_questions": 5,
+        "sub_questions": 4,
         "max_queries": 5,
         "query_intents": ["官方文档", "GitHub", "release notes", "benchmark"],
         "ensure_official_site_query": true,
@@ -69,8 +69,8 @@
         "page_bonus": { "comparison": 2, "multihop": 1, "round": 1 },
         "max_retrieval_rounds": 2,
         "max_gap_queries": 2,
-        "coverage_min": 0.75,
-        "coverage_threshold": 0.6,
+        "coverage_min": 0.6,
+        "coverage_threshold": 0.5,
         "fetch_concurrency": 3,
         "search_concurrency": 3
       },

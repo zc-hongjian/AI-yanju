@@ -5,7 +5,7 @@
 >
 > 14 节点 LangGraph 图 · 3 次 human-in-the-loop · 引用可回溯 · 断点恢复 · 可观测 Trace/成本 · 本地知识库 RAG
 
-**当前状态**：349 个测试全绿 · 9 项功能验收 9/9 · 知识库验收 6/6 · 真实联网 40 题评测已完成
+**当前状态**：373 个测试全绿 · 9 项功能验收 9/9 · 知识库验收 6/6 · 真实联网 40 题评测已完成
 
 ---
 
@@ -215,7 +215,7 @@ python check_llm.py               # 真实调用一次，确认 Key/Base URL/模
 | profile | 定位 | 关键差异 |
 | --- | --- | --- |
 | `auto` | 现状基线 | 沿用现有技术/对比/市场/争议判定，报告 ≤1000 字 |
-| `tech` | 技术选型与开发指南 | 5 个子问题 / 5 条检索 / 6 页（硬上限 10）、官方站与 GitHub 查询兜底、官方域名加权、证据带 `kind/version`、报告 ≤1600 字、压缩保留代码块、对比题强制表格 |
+| `tech` | 技术选型与开发指南 | 4 个子问题 / 5 条检索 / 6 页（硬上限 10）、官方站与 GitHub 查询兜底、GitHub 官方仓库检索、相关性门（拒绝污染的 Bing 结果）、官方域名加权、证据带 `tech_kind/version/applies_to`、报告 ≤1600 字、压缩保留代码块、对比题强制表格、代码块/对比表兜底、Reader 抓取降级 |
 
 用法：
 
@@ -241,6 +241,10 @@ export AGENT_PROFILE=tech     # bash
   仍然优先（不会覆盖用户选择）；
 - 数值优先级：显式环境变量（与内建默认不同）> profile > 内建默认。例如临时压测可设
   `AGENT_REPORT_MAX_CHARS=400`，会覆盖 tech 的 1600；
+- 检索与抓取加固（2026-12-19）：Bing 默认 `cn.bing.com` + 跳转解码 + 结果相关性门；
+  含 `github` 的查询走 GitHub 仓库检索拿官方仓库；直连失败（5xx/JS 空页/SSL）时用 Reader 代理降级；
+  `meta refresh` 跳转壳页自动跟随；失败域名会扩大抓取尝试上限。详见
+  [开发文档/检索与抓取加固.md](开发文档/检索与抓取加固.md)；
 - 场景二评测集：`evaluation/datasets/tech_selection.jsonl`（20 题，官方域名/版本字段），
   跑法 `python evaluation/run_eval.py --mode mock --tag tech_mock --profile tech --dataset evaluation/datasets/tech_selection.jsonl`。
 
@@ -425,7 +429,7 @@ mock 流水线基线：成功率 100%、覆盖率 90%、支持率 100%、延迟 
 ## 测试与验收
 
 ```bash
-pytest -q                              # 349 passed
+pytest -q                              # 373 passed
 python evaluation/acceptance_check.py  # 9/9（生成 FUNCTIONAL_ACCEPTANCE.md）
 python evaluation/kb_check.py          # 6/6（只给 knowledge/、不联网）
 ```
@@ -439,7 +443,7 @@ python evaluation/kb_check.py          # 6/6（只给 knowledge/、不联网）
 | [原型图/](原型图/) | 22 张页面原型/界面截图（含索引） |
 | [开发文档/](开发文档/) | 接口文档、前端契约、视觉重做需求、数据库设计、质量与可靠性设计、测试与验收、评测方法、优化记录、验收/评测报告 |
 | [frontend/](frontend/) · [backend/](backend/) | 前端/后端代码索引（代码仍在根目录） |
-| [tests/](tests/) | 50 个测试文件 / 349 用例 |
+| [tests/](tests/) | 51 个测试文件 / 373 用例 |
 | [PROJECT_SUMMARY.md](PROJECT_SUMMARY.md) | 项目快照（架构、能力矩阵、限制） |
 | [docs/](docs/) | 已迁移，仅指向 原型图/ |
 

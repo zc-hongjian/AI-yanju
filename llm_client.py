@@ -1008,9 +1008,36 @@ def filter_evidence(
                 "confidence": round(max(0.0, min(1.0, confidence)), 2),
                 "stance": stance,
                 "numbers": numbers,
+                **_schema_extras(raw),
             }
         )
     return items, dropped
+
+
+# 场景 schema 的结构化字段：由 summarize_evidence 按 profile 要求 LLM 输出，这里原样带下去
+_EVIDENCE_EXTRA_FIELDS = (
+    "tech_kind",
+    "version",
+    "applies_to",
+    "entity",
+    "metric",
+    "value",
+    "unit",
+    "year",
+    "scope",
+    "method",
+    "sample",
+    "conclusion",
+)
+
+
+def _schema_extras(raw: dict[str, Any]) -> dict[str, str]:
+    extras: dict[str, str] = {}
+    for key in _EVIDENCE_EXTRA_FIELDS:
+        value = raw.get(key)
+        if isinstance(value, (str, int, float)) and str(value).strip():
+            extras[key] = str(value).strip()[:80]
+    return extras
 
 
 _NOISE_SEPARATOR_RE = re.compile(r"\s/\s")

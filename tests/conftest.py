@@ -39,6 +39,8 @@ os.environ["AGENT_KB_INDEX"] = str(_TEST_DATA_DIR / "kb_index.json")
 # 缓存默认关闭：既有用例断言的是“每次真的调用工具”，不能命中缓存被短路；
 # 缓存/审计的库也都放临时目录，避免测试把 data/ 写脏。
 os.environ["AGENT_CACHE_ENABLED"] = "0"
+# 抓取降级默认关闭：测试里不允许访问第三方 Reader；需要验证降级的用例自己 setenv=1
+os.environ["AGENT_READER_FALLBACK"] = "0"
 os.environ["AGENT_CACHE_DB"] = str(_TEST_DATA_DIR / "cache.sqlite")
 os.environ["AGENT_WRITE_AUDIT_DB"] = str(_TEST_DATA_DIR / "write_audit.sqlite")
 

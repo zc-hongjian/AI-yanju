@@ -468,6 +468,9 @@ JUNK_RESULT_HOSTS = {
     "translate.google.com",
     "translate.google.cn",
     "deepl.com",
+    # 图片搜索聚合页 / 付费文库占位页：抓不到可用正文
+    "image.so.com",
+    "wenku.csdn.net",
     # AI 工具导航/榜单站：正文是工具目录，不是研究证据
     "ai-bot.cn",
 }
@@ -494,6 +497,8 @@ def _is_junk_result_url(url: str) -> bool:
     if host.endswith("so.com") and (path.startswith("/s") or "/search" in path):
         return True
     if host.endswith("bing.com") and "/search" in path:
+        return True
+    if host.endswith("bing.com") and "/ck/" in path:
         return True
     if host.endswith("baidu.com") and path.startswith("/s"):
         return True
@@ -883,6 +888,13 @@ def plan_research(state: ResearchState) -> dict[str, Any]:
     )
     # 场景 profile 的补充查询（官方站 / GitHub / 意图词）；auto 下两开关为 false，不改变现状
     plan["queries"] = _ensure_profile_queries(question, list(plan.get("queries") or []), profile)
+    # 场景 profile 指定了子问题数量时截断（证据量跟不上 5 个子问题，覆盖率会被稀释）
+    try:
+        configured_sub = int(_profile_value(profile, "plan.sub_questions", 0) or 0)
+    except (TypeError, ValueError):
+        configured_sub = 0
+    if configured_sub and str(profile.get("id") or "auto") != "auto":
+        plan["sub_questions"] = list(plan.get("sub_questions") or [])[:configured_sub]
     latency = _elapsed_ms(start)
     queries = plan.get("queries") or []
     sub_questions = plan.get("sub_questions") or []
@@ -959,12 +971,16 @@ def search_web_node(state: ResearchState) -> dict[str, Any]:
             ]
             dropped_junk = len(hits) - len(usable_hits)
             results.extend(usable_hits)
+            providers = sorted(
+                {str(hit.get("provider") or "") for hit in usable_hits if hit.get("provider")}
+            )
             sl.add(
                 node_name="search_web",
                 tool_name="search_web",
                 input_summary=f"[第{round_no + 1}轮] {query_used}",
                 output_summary=(
                     f"{len(usable_hits)} 条结果"
+                    + (f"（来源：{'/'.join(providers)}）" if providers else "")
                     + (f"（过滤 {dropped_junk} 条视频/搜索聚合页）" if dropped_junk else "")
                     + ("（site: 查询 0 结果，已回退无 site: 查询）" if site_fallback else "")
                 ),
@@ -1082,9 +1098,14 @@ def fetch_pages_node(state: ResearchState) -> dict[str, Any]:
     retry_counts = dict(state.get("retry_counts") or {})
     fetch_budget = float(os.getenv("AGENT_FETCH_NODE_BUDGET", "45"))
     try:
-        max_attempts = max(1, int(os.getenv("AGENT_FETCH_MAX_ATTEMPTS", "8")))
+        base_max_attempts = max(1, int(os.getenv("AGENT_FETCH_MAX_ATTEMPTS", "8")))
     except ValueError:
-        max_attempts = 8
+        base_max_attempts = 8
+    try:
+        attempts_cap = max(base_max_attempts, int(os.getenv("AGENT_FETCH_ATTEMPTS_CAP", "12")))
+    except ValueError:
+        attempts_cap = 12
+    max_attempts = base_max_attempts
     started = time.perf_counter()
     attempts = 0
     stop_reason: str | None = None
@@ -1157,6 +1178,8 @@ def fetch_pages_node(state: ResearchState) -> dict[str, Any]:
                 else:
                     detail = f"抓到正文 {page.get('chars', 0)} 字符（编码 {encoding}"
                     detail += f"，丢弃乱码 {dropped_blocks} 段）" if dropped_blocks else "）"
+                    if page.get("via_reader"):
+                        detail += "；直连失败，经 Reader 降级"
                 sl.add(
                     node_name="fetch_pages",
                     tool_name="fetch_page",
@@ -1189,6 +1212,9 @@ def fetch_pages_node(state: ResearchState) -> dict[str, Any]:
                     latency_ms=result.latency_ms,
                     error=result.error,
                 )
+        # 失败域名会消耗尝试次数：每多一个失败域名就 +1 次尝试（封顶 attempts_cap），
+        # 避免官方站 403/5xx 吃光预算、导致可用正文页数不足。
+        max_attempts = min(attempts_cap, base_max_attempts + len(failed_hosts))
     if stop_reason:
         errors.append({"node": "fetch_pages", "type": "budget_exceeded", "error": stop_reason})
         sl.add(
@@ -1986,6 +2012,14 @@ def draft_review(state: ResearchState) -> dict[str, Any]:
     if market:
         raw, rewrite_table_fixes = reporting.ensure_market_table(raw, evidence)
         pre_fixes.extend(rewrite_table_fixes)
+    # 对比题缺表：重写/网络失败时用证据卡片补一张最小表（降级兜底，表头不冒充 A/B 对比）
+    if comparison:
+        raw, comparison_fixes = reporting.ensure_comparison_table(raw, evidence)
+        pre_fixes.extend(comparison_fixes)
+    # 技术类：证据原文里有围栏代码/配置时，报告缺代码块则补入（不编造代码）
+    if _profile_instructions(state)["keep_code_blocks"]:
+        raw, code_fixes = reporting.ensure_tech_code_block(raw, evidence)
+        pre_fixes.extend(code_fixes)
     raw, fixes = reporting.repair_draft(raw, evidence, uncovered=uncovered)
     fixes = pre_fixes + fixes
     # 字数硬约束：模型经常忽略字数上限，这里用确定性后处理压到上限内

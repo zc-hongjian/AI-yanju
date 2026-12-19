@@ -68,8 +68,9 @@ def test_tech_extends_auto_and_overrides_selected_fields():
     assert tech["id"] == "tech"
     # 继承自 auto 的字段
     assert tech["retrieval"]["max_gap_queries"] == 2
-    assert tech["retrieval"]["coverage_min"] == 0.75
     # tech 自己覆盖的字段
+    assert tech["retrieval"]["coverage_min"] == 0.6
+    assert tech["plan"]["sub_questions"] == 4
     assert tech["retrieval"]["max_pages"] == 6
     assert tech["report"]["max_chars"] == 1600
     assert tech["report"]["table_mode"] == "comparison"
